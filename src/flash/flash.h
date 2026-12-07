@@ -1200,6 +1200,10 @@ public:
 private:
     struct SlotState {
         std::vector<float*> S, conv_hist, conv_pend, rec_pend, ple_hist, ple_pend, ik_tail;  // per layer (+ MTP ik_tail)
+        // [loop] the extra passes' isolated GDN state (alloc_state / alloc_slots): [pass-1][layer], the core GDN
+        // layers only (loop_.is_core(il) && il % 4 != 3; their QSA rows are the KV side, phase 2b-3). Empty: no
+        // adapter loaded. pieces_of / ws_state / reset_slot carry them like the state above.
+        std::vector<std::vector<float*>> lS, lconv_hist, lconv_pend, lrec_pend;
         unsigned* stepc = nullptr;
     };
     struct GraphSet {
@@ -1688,6 +1692,10 @@ private:
     // [qfn-bdec-lend] slot-state blocks (alloc_slots): [address, bytes] per slot; ss_want_: slots whose block the cache
     // may use (no conversation, set by ss_release), ss_taken_: lent now (applied by ec_tick, taken back by ss_claim)
     std::vector<std::pair<char*, size_t>> ss_regs_;
+    // [loop] the extra passes' GDN state workspace (alloc_state: the bound slot's live copy; alloc_slots carves the
+    // per-slot storage inside the slot's ss block): [pass-1][layer], core GDN layers only. loop_ws_passes_ = T - 1
+    std::vector<std::vector<float*>> loop_ws_S_, loop_ws_conv_, loop_ws_pend_, loop_ws_rec_;
+    int loop_ws_passes_ = 0;
     std::atomic<unsigned long long> ss_want_{0};  // (set by the driver thread: ss_release)
     unsigned long long ss_taken_ = 0;
     bool ss_on_ = false;

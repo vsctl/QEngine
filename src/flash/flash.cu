@@ -2943,6 +2943,29 @@ void Worker::alloc_state() {
             L.ple_pend = (float*)dalloc((size_t)MAXP * RW * 4);
         }
     }
+    // [loop] the extra passes' isolated GDN state workspace (the bound slot's live copy; alloc_slots carves the
+    // per-slot storage from the same templates, and pieces_of / ws_state / reset_slot carry them everywhere).
+    // Core GDN layers only: the core's QSA layers (li % 4 == 3, as the trunk counts them) hold their per-pass
+    // rows on the KV side (phase 2b-3). The D3 C workers load no adapter: no loop state there.
+    if (loop_.passes() >= 2) {
+        loop_ws_passes_ = loop_.passes() - 1;
+        loop_ws_S_.assign(loop_ws_passes_, std::vector<float*>(LAYERS + 1, nullptr));
+        loop_ws_conv_.assign(loop_ws_passes_, std::vector<float*>(LAYERS + 1, nullptr));
+        loop_ws_pend_.assign(loop_ws_passes_, std::vector<float*>(LAYERS + 1, nullptr));
+        loop_ws_rec_.assign(loop_ws_passes_, std::vector<float*>(LAYERS + 1, nullptr));
+        size_t ws_b = 0;
+        for (int lp = 0; lp < loop_ws_passes_; lp++)
+            for (int il = loop_.core_start(); il < loop_.core_end(); il++) {
+                if (il % 4 == 3) continue;  // QSA layer
+                loop_ws_S_[lp][il] = (float*)dalloc((size_t)vl * DK * DV * 4);
+                loop_ws_conv_[lp][il] = (float*)dalloc((size_t)3 * ch * 4);
+                loop_ws_pend_[lp][il] = (float*)dalloc((size_t)MAXP * ch * 4);
+                loop_ws_rec_[lp][il] = (float*)dalloc((size_t)2 * MAXP * vl * DREC * 4);
+                ws_b += (size_t)vl * DK * DV * 4 + (size_t)3 * ch * 4 + (size_t)MAXP * ch * 4 + (size_t)2 * MAXP * vl * DREC * 4;
+            }
+        fprintf(stderr, "[flash] GPU%d loop state: %d extra pass(es) x core GDN layers, %.1f MB workspace "
+                "(+ the same per sequence slot; alloc_slots)\n", dev_, loop_ws_passes_, (double)ws_b / 1048576.0);
+    }
     stepc_ = (unsigned*)dalloc(4);
     if (p_.pp()) {  // pipeline stage: the decode rows' hand-off staging (prefill rows go straight into the batch R)
         pp_din_ = (float*)dalloc((size_t)MAXM * RW * 4);   // (batched steps: up to MAXM rows of a sequence group)

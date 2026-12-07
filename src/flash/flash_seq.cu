@@ -63,6 +63,13 @@ Worker::SlotState Worker::ws_state() const {
         q.S[li] = L.S; q.conv_hist[li] = L.conv_hist; q.conv_pend[li] = L.conv_pend; q.rec_pend[li] = L.rec_pend;
         q.ple_hist[li] = L.ple_hist; q.ple_pend[li] = L.ple_pend; q.ik_tail[li] = L.ik_tail;
     }
+    // [loop] the extra passes' workspace state (alloc_state; core GDN layers only)
+    for (int lp = 0; lp < loop_ws_passes_; lp++) {
+        q.lS.push_back(loop_ws_S_[lp]);
+        q.lconv_hist.push_back(loop_ws_conv_[lp]);
+        q.lconv_pend.push_back(loop_ws_pend_[lp]);
+        q.lrec_pend.push_back(loop_ws_rec_[lp]);
+    }
     q.stepc = stepc_;
     return q;
 }
@@ -98,6 +105,19 @@ void Worker::pieces_of(const SlotState& q, bool pend, std::vector<Piece>& out) c
         }
         if (q.ik_tail[li]) out.push_back({(char*)q.ik_tail[li], (size_t)IDX_TAIL * IDX_HD * 4});
     }
+    // [loop] the extra passes' GDN state (core GDN layers; the same piece sizes as the state above, so the
+    // workspace / slot / archive / disk layouts stay in lockstep)
+    for (size_t lp = 0; lp < q.lS.size(); lp++)
+        for (int li = 0; li <= LAYERS; li++) {
+            if (q.lS[lp][li]) {
+                out.push_back({(char*)q.lS[lp][li], (size_t)vl * DK * DV * 4});
+                out.push_back({(char*)q.lconv_hist[lp][li], (size_t)3 * ch * 4});
+                if (pend) {
+                    out.push_back({(char*)q.lconv_pend[lp][li], (size_t)MAXP * ch * 4});
+                    out.push_back({(char*)q.lrec_pend[lp][li], (size_t)2 * MAXP * vl * DREC_BYTES});
+                }
+            }
+        }
     if (pend) out.push_back({(char*)q.stepc, 4});
 }
 
@@ -195,8 +215,16 @@ void Worker::alloc_slots() {
         CUDA_CHECK(cudaStreamSynchronize(st_));
         CUDA_CHECK(cudaMemcpy(spslot_, d.data(), d.size() * sizeof(SampleParams), cudaMemcpyHostToDevice));
     }
-    for (auto& q : slots_)
+    for (auto& q : slots_) {
         for (auto* v : {&q.S, &q.conv_hist, &q.conv_pend, &q.rec_pend, &q.ple_hist, &q.ple_pend, &q.ik_tail}) v->assign(LAYERS + 1, nullptr);
+        // [loop] the extra passes' state vectors (empty without an adapter: loop_ws_passes_ = 0)
+        for (int lp = 0; lp < loop_ws_passes_; lp++) {
+            q.lS.push_back(std::vector<float*>(LAYERS + 1, nullptr));
+            q.lconv_hist.push_back(std::vector<float*>(LAYERS + 1, nullptr));
+            q.lconv_pend.push_back(std::vector<float*>(LAYERS + 1, nullptr));
+            q.lrec_pend.push_back(std::vector<float*>(LAYERS + 1, nullptr));
+        }
+    }
     // [qfn-bdec-lend] one block per slot (its pieces carved at 256-byte alignment): a slot without a conversation lends
     // the block to the expert cache (ec_init / ss_release), taken back zeroed on its first touch (ss_claim)
     ss_regs_.assign(ns, {nullptr, 0});
@@ -221,6 +249,15 @@ void Worker::alloc_slots() {
                 q.ple_hist[li] = get(L.ple_hist, (size_t)9 * RW * 4);
                 q.ple_pend[li] = get(L.ple_pend, (size_t)MAXP * RW * 4);
                 q.ik_tail[li] = get(L.ik_tail, (size_t)IDX_TAIL * IDX_HD * 4);
+                // [loop] the extra passes' GDN state (templates: the loop workspace, non-null on the core GDN
+                // layers only; the block carries them like the state above, so ss_claim's zeroing and the
+                // lending cover them)
+                for (int lp = 0; lp < loop_ws_passes_; lp++) {
+                    q.lS[lp][li] = get(loop_ws_S_[lp][li], (size_t)vl * DK * DV * 4);
+                    q.lconv_hist[lp][li] = get(loop_ws_conv_[lp][li], (size_t)3 * ch * 4);
+                    q.lconv_pend[lp][li] = get(loop_ws_pend_[lp][li], (size_t)MAXP * ch * 4);
+                    q.lrec_pend[lp][li] = get(loop_ws_rec_[lp][li], (size_t)2 * MAXP * vl * DREC_BYTES);
+                }
             }
             if (!pass && off) {
                 ss_regs_[s] = {(char*)dalloc(off), off};  // (dalloc zeroes it)
