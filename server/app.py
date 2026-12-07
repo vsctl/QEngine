@@ -41,7 +41,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from agents import Tracker
-from qe_env import env_float, env_int, env_str, set_env
+from qe_env import add_cors, env_float, env_int, env_str, set_env
 import loop_guard
 from content_markers import OUT_MARK, SENT, Markers, escape_out, mark, out_marks, unmark
 from engine import Engine, EngineRefused, SequenceFault, StartRefused, drain_logs
@@ -4488,6 +4488,7 @@ def anthropic_tools(tools):
 
 def build_app(gen: Generator, args):
     app = FastAPI()
+    add_cors(app)  # browser pages (file:// etc.) may call the API directly; QE_CORS tunes it
     model_name = args.served_name
     gen.steer = gen.engine.steer_info()  # activation steering vectors loaded by the engine (server/steering.py)
     gen.loop = gen.engine.loop_info() if hasattr(gen.engine, "loop_info") else {}  # [loop] the looped adapter's config

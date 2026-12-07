@@ -531,7 +531,9 @@ class StopMatch:
 def build_app(s):
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse, StreamingResponse
+    from qe_env import add_cors
     app = FastAPI()
+    add_cors(app)  # browser pages (file:// etc.) may call the API directly; QE_CORS tunes it
     name = s.a.served_name
 
     @app.get("/health")

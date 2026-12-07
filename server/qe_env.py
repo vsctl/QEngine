@@ -79,3 +79,21 @@ def env_float(name, default):
     except ValueError:
         _warn(name, v, "a number")
         return default
+
+
+def add_cors(app):
+    """Browser CORS for the HTTP API (server/app.py, dsv4_app.py, replica.py).
+
+    A page opened as file:// (or any other origin) sends a CORS preflight before a JSON POST;
+    without Access-Control-Allow-Origin headers the browser blocks the response and the page
+    cannot tell a blocked request from a server that is down. Default: allow every origin (a
+    local inference box). QE_CORS=0/off/none turns the headers off entirely; a comma-separated
+    list of origins restricts them to those origins.
+    """
+    val = env_str("QE_CORS")
+    if val is not None and val.strip().lower() in ("0", "off", "none", "no"):
+        return  # explicitly disabled: no CORS headers
+    from starlette.middleware.cors import CORSMiddleware
+    origins = ["*"] if val is None else [o.strip() for o in val.split(",") if o.strip()] or ["*"]
+    app.add_middleware(CORSMiddleware, allow_origins=origins,
+                       allow_methods=["*"], allow_headers=["*"], max_age=86400)

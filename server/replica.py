@@ -46,7 +46,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
-from qe_env import env_float, env_int, env_str
+from qe_env import add_cors, env_float, env_int, env_str
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 STICKY_CHARS = env_int("QE_REPLICA_STICKY_CHARS", 4000)
@@ -488,6 +488,7 @@ def build_router_app(rt: Router):
         task.cancel()
 
     app = FastAPI(lifespan=lifespan)
+    add_cors(app)  # browser pages (file:// etc.) may call the API directly; QE_CORS tunes it
 
     @app.get("/health")
     async def health():
@@ -556,7 +557,10 @@ def build_router_app(rt: Router):
                 release()
                 await up.aclose()
 
-        rh = {k: v for k, v in up.headers.items() if k.lower() not in HOP and k.lower() not in ("date", "server")}
+        # access-control-* stripped: the router's own CORSMiddleware adds them (the worker's copies
+        # would duplicate the headers and the browser rejects a doubled Access-Control-Allow-Origin)
+        rh = {k: v for k, v in up.headers.items() if k.lower() not in HOP and k.lower() not in ("date", "server")
+              and not k.lower().startswith("access-control-")}
         return StreamingResponse(relay(), status_code=up.status_code, headers=rh, background=BackgroundTask(release))
 
     async def routed(req: Request, path):
