@@ -8306,6 +8306,7 @@ void Worker::run_cached(std::map<long long, cudaGraphExec_t>& cache, long long k
     if (cph_ && cp_peer_ && g_cp_pace.load(std::memory_order_relaxed)) { fn(); xb_keep(false); return; }  // [cp-pace] (host-paced layers)
     if (part_on_) { fn(); xb_keep(false); return; }  // [q4cp-smres] (C worker in its green partition: no graphs there)
     if (lp_on()) { fn(); xb_keep(false); return; }  // logprobs: the prompt of such a slot runs eagerly (its buffer is per slot)
+    if (looped()) { fn(); xb_keep(false); return; }  // [loop 2c] a looped prefill runs eagerly until 2c-4 keys the graphs on the loop config (the batched prefill graphs are another key space: loop slots never reach them, the FE's refusal)
     // a key whose graph is larger than the whole graph budget (inst_graph, review F2) is not captured again
     if (graphs && !gbig_keys_.empty() && gbig_keys_.count(xk)) { fn(); xb_keep(false); return; }
     // prefill-side caches (prompt-shaped keys): every call is counted and stamps its key; a key is captured only when
@@ -11433,7 +11434,7 @@ void Worker::spec_launch(int k, bool lookup) {
         sel_on_ = spos_ + kv + kd + 2 > IDX_BUDGET + IDX_R - 1;
         static const bool graphs = env_int("FLASH_GRAPH", 1);
         dfl_mode_ = mode;
-        if (!graphs) {
+        if (!graphs || looped()) {  // [loop 2c] a looped verify runs eagerly until 2c-4 keys the graphs on the loop config
             spec_body(kv, false, kd);
         } else {
             const long long key = (1LL << 40) | ((long long)sampling_ << 20) | ((long long)sel_on_ << 16) | ((long long)mode << 24) |
@@ -11480,7 +11481,7 @@ void Worker::spec_launch(int k, bool lookup) {
     ht_spec_ = false;
     if (ht) ht_tl_[1] = ht_now();
     static const bool graphs = env_int("FLASH_GRAPH", 1);
-    if (!graphs) {
+    if (!graphs || looped()) {  // [loop 2c] a looped verify runs eagerly until 2c-4 keys the graphs on the loop config
         sel_on_ = sp + k + kc + 2 > IDX_BUDGET + IDX_R - 1;  // (as the graph path; qfn_confk review L5: eager conf-off steps kept a stale value)
         spec_body(k, lookup);
     } else {
@@ -11515,7 +11516,7 @@ void Worker::spec_launch_con(int kv, int kd) {
     ec_tick(spos_ + 2 * std::max(kv, kd) + 2, 0);
     static const bool graphs = env_int("FLASH_GRAPH", 1);
     sel_on_ = spos_ + 2 * std::max(kv, kd) + 2 > IDX_BUDGET + IDX_R - 1;
-    if (!graphs || lp_on()) {  // (logprobs: the copy's host buffer is per slot, the graphs are not)
+    if (!graphs || lp_on() || looped()) {  // (logprobs: the copy's host buffer is per slot, the graphs are not; [loop 2c] a looped verify runs eagerly until 2c-4)
         spec_body(kv, false, kd);
         return;
     }
@@ -11744,8 +11745,10 @@ void Worker::forward(const int* tokens, int pos, int m, const bf16* ple_rows, in
     pp_in_rows(pp_din_, m);  // pipeline stage after the first: the previous stage's rows
     static const bool graphs = env_int("FLASH_GRAPH", 1);
     // a grammar-constrained forward (--mtp-k 0: structured output, the thinking budget's forced close) runs eagerly: the
-    // graphs are keyed without the mask, so a graph captured unconstrained would replay without it
-    if (!graphs || dump_ || con_) {
+    // graphs are keyed without the mask, so a graph captured unconstrained would replay without it. A looped forward
+    // runs eagerly the same way until 2c-4 keys the graphs on the loop config (a looped capture would replay for a
+    // bypass request and a stock capture for looped)
+    if (!graphs || dump_ || con_ || looped()) {
         body(m);
     } else {
         cudaGraphExec_t& gm = graph_[sampling_][sel_on_][m];

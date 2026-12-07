@@ -823,6 +823,16 @@ struct FE {
         omega = loop_ovr.omega >= 0.f ? loop_ovr.omega : loop_omega;
         thinking = loop_ovr.thinking >= 0 ? loop_ovr.thinking : loop_thinking;
     }
+    // [loop 2c] whether a slot's conversation runs the looped trunk (its loop key's passes >= 2): such a slot steps
+    // alone (qe_step_batch refuses it into the batched launch) and prefills in single PFM chunks through
+    // Worker::prefill — the batched trunks carry no loop branch. No adapter / no conversation / bypass key: false.
+    bool slot_loop(const Slot& q) const {
+        if (!loop_passes || !q.conv || q.conv->loop < 0) return false;
+        int p = 0, th = 0;
+        float om = 0.f;
+        flash::loop_unkey(q.conv->loop, p, om, th);
+        return p >= 2;
+    }
     // [loop 2c] a slot's first-thinking-end position: -1 when the coda is not gated (thinking off), else the first
     // think id in the conversation's history (INT64_MAX: none yet — the device tracks it from there). The history is
     // the slot's processed tokens (sl[s].hist), which qe_start_begin finalizes before the first forward.
@@ -1055,11 +1065,13 @@ struct FE {
     void bind(int s) {
         drain();
         const int b = sl[s].base;
-        if (loop_passes) {  // [loop 2c] the effective config of the bound slot's next forward follows the bind
+        if (loop_passes) {  // [loop 2c] the bound slot's loop config follows the bind: its conversation's own key
+            // (qe_set_loop's override is a start's — another request's config must not reconfigure a decoding slot)
             int passes;
             float omega;
             int thinking;
-            loop_eff(passes, omega, thinking);
+            if (sl[s].conv && sl[s].conv->loop >= 0) flash::loop_unkey(sl[s].conv->loop, passes, omega, thinking);
+            else loop_eff(passes, omega, thinking);  // (a start in flight: its conversation is bound after this bind)
             job = [&](int r) { W[r]->use_slot(s, b); W[r]->set_loop_cfg(passes, omega, loop_think); };
         } else {
             job = [&](int r) { W[r]->use_slot(s, b); };
@@ -3673,7 +3685,9 @@ static bool pp_may_take(FE* e, const FE::Pf& pf, long long* thr_out) {
     if (n - 1 - i < thr || n - 1 - i < PFM) return false;
     if (h.cp && n > h.cp_ctx) return false;  // [q35-ctx-1m] beyond the C workers' context: TP
     const Slot& q = e->sl[pf.slot];
-    if (!pf.dev.empty() || pf.img_n || q.con || (q.conv && q.conv->steer >= 0) || e->W[0]->rope_shift(pf.slot)) return false;
+    // [loop 2c] a looped prompt never enters the pipeline: its C workers run the stock trunk (no adapter, no loop
+    // state); it prefills TP-wise on the ranks, which run the looped trunk (2c-6: D3 off with the adapter loaded)
+    if (!pf.dev.empty() || pf.img_n || q.con || (q.conv && q.conv->steer >= 0) || e->W[0]->rope_shift(pf.slot) || e->slot_loop(q)) return false;
     if (e->W[0]->slot_prev_m(pf.slot) != 0) return false;  // pending rows of a step: the TP path commits them first
     // the system-end checkpoint (pinned prefixes) a short way ahead: TP gets there first; (L4) without the D3 checkpoints
     // (FLASH_CP_CKPT=0 / no room for the state copy) D3 cannot save it at all: TP up to it wherever it lies
@@ -5799,13 +5813,13 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         target = new_conv(nullptr);
     }
     e->hold = nullptr;
-    if (e->loop_passes) {  // [loop 2c] restore the slot's first-thinking-end position from the conversation history
-        int passes;       // (the device tracks it from there; -1 a thinking-off request, INT64_MAX a history without
-        float omega;      // </think> yet). qe_start_begin is a free function: the FE members go through e->.
-        int thinking;
-        e->loop_eff(passes, omega, thinking);
+    if (e->loop_passes) {  // [loop 2c] the start's own config (qe_set_loop's override, packed in lk): pushed to the
+        int passes;       // devices — the bind above ran before this conversation was bound, so it could only have had
+        float omega;      // the previous occupant's key — and the slot's first-thinking-end position restored from the
+        int thinking;     // conversation history (the device tracks it from there; -1 a thinking-off request,
+        flash::loop_unkey(lk, passes, omega, thinking);  // INT64_MAX a history without </think> yet)
         const long long close = e->loop_close_of(y, thinking);
-        e->each([&](Worker* w) { w->set_loop_close(y, close); }, "set_loop_close");
+        e->each([&](Worker* w) { w->set_loop_cfg(passes, omega, e->loop_think); w->set_loop_close(y, close); }, "set_loop");
     }
     // [q35-dfl-rev M4] the drafter choice (DFlash2 / MTP picker) belongs to the conversation: kept only for the live end of
     // the slot's own conversation, reset for every other start (a new conversation from a pinned prefix / checkpoint /
@@ -6062,7 +6076,10 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
     const int* r3 = pf.r3.empty() ? nullptr : pf.r3.data();
     const int pslot = pf.slot;
     auto& hist = e->S().hist;
-    static const bool pfb = !(env_int("FLASH_PFB", 1) == 0);
+    // [loop 2c] a looped slot prefills in single PFM chunks through Worker::prefill (the looped trunk): the batched
+    // prefill (prefill_batch -> trunk_batch) carries no loop branch and runs batches past PFM rows (the loop's
+    // anchor / m_prev buffers are [PFM][RW])
+    const bool pfb = !(env_int("FLASH_PFB", 1) == 0) && !e->slot_loop(e->sl[pslot]);
     // big batches (past pf_batch_base(), buffers borrowed from the expert cache) only when the chunk budget asks for
     // them: the server's 2048-token chunks keep the base batch
     const bool big = pfb && budget > e->W[0]->pf_batch_base() - PFM;
@@ -6269,7 +6286,7 @@ int qe_prefill_multi_caps(void* p, const int* slots, int nslots, int budget, int
     for (int i = 0; i < nslots && (int)pk.size() < Worker::PFSEG_MAX; i++) {
         FE::Pf* pf = e->pf_of(slots[i]);
         if (solo[i]) continue;
-        if (!pf || pf->i >= pf->n || !pf->r3.empty() || pf->img_n || w0.rope_shift(pf->slot) || e->sl[pf->slot].con) continue;
+        if (!pf || pf->i >= pf->n || !pf->r3.empty() || pf->img_n || w0.rope_shift(pf->slot) || e->sl[pf->slot].con || e->slot_loop(e->sl[pf->slot])) continue;  // ([loop 2c] a looped prompt prefills alone, in single chunks: the batched trunk carries no loop branch)
         while (!pf->cks.empty() && pf->cks.front() <= pf->i) pf->cks.erase(pf->cks.begin());
         int want = pf->n - pf->i;
         if (!pf->cks.empty() && pf->cks.front() < pf->i + want) want = pf->cks.front() - pf->i;  // ends at the checkpoint
@@ -7138,7 +7155,7 @@ static void bahead(FE* e, const int* slots, int n, int kb, const int* out, const
     std::vector<int> lims(n), rows(n);
     for (int i = 0; i < n; i++) {
         const Slot& q = e->sl.at(slots[i]);
-        if (cnt[i] <= 0 || q.fault || q.con || q.paused || q.noahead || q.pending < 0 || q.remain == 0) return;
+        if (cnt[i] <= 0 || q.fault || q.con || e->slot_loop(q) || q.paused || q.noahead || q.pending < 0 || q.remain == 0) return;  // ([loop 2c] a looped slot in the list: no launch-ahead, the batched trunks carry no loop branch)
         if (q.want_drafts && !stop_ahead()) return;  // (FLASH_STOP_AHEAD=0: as before the branch)
         // [q4-stop-ahead] stop strings: the drafts the launched step verifies must be the ones qe_drafts returns (taken at
         // this step's finish: the speculative row; not forced tokens)
@@ -7189,7 +7206,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
         const Slot& q = e->sl.at(slots[i]);
         // [q4-stop-ahead] a stop risk found since the launch concerns the launched step itself: it is taken (it stays
         // undoable: nothing is launched after it); a limit lowered since the launch dropped it (qe_set_limit)
-        take = !q.con && !q.paused && !q.fault && (stop_ahead() || (!q.noahead && !q.want_drafts));
+        take = !q.con && !q.paused && !q.fault && !e->slot_loop(q) && (stop_ahead() || (!q.noahead && !q.want_drafts));  // ([loop 2c] a slot looped since the launch: dropped, as a constrained one)
     }
     if (take) {
         prof_steps_tick();
@@ -7260,8 +7277,9 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
         if (q.remain > 0) l = std::min(l, q.remain - 1);
         return l;
     };
-    for (int i = 0; i < n; i++)  // grammar-constrained slots step alone (their masks / drafts are per step)
-        if (e->sl.at(slots[i]).con && e->sl[slots[i]].pending >= 0 && !conb(e->sl[slots[i]])) {
+    for (int i = 0; i < n; i++)  // grammar-constrained and looped slots step alone (their masks / loop passes are per step; [loop 2c])
+        if ((e->sl.at(slots[i]).con && e->sl[slots[i]].pending >= 0 && !conb(e->sl[slots[i]])) ||
+            (e->slot_loop(e->sl[slots[i]]) && e->sl[slots[i]].pending >= 0)) {
             if (e->sl[slots[i]].paused) { cnt[i] = 0; continue; }  // waits like any paused slot (resume_paused below)
             if (e->cs != slots[i]) e->bind(slots[i]);
             Slot& qc = e->sl[slots[i]];
@@ -7287,7 +7305,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     e->reclaim_idle();  // idle conversations out of VRAM for the expert cache (KV in VRAM, archive on)
     for (int i = 0; i < n; i++) {
         Slot& q = e->sl.at(slots[i]);
-        if (q.con && !conb(q)) continue;
+        if ((q.con && !conb(q)) || e->slot_loop(q)) continue;  // ([loop 2c] a looped slot stepped alone above, or is still prefilling: no tokens from the batched path)
         cnt[i] = 0;
         if (q.pending >= 0 && e->paused_forever(q)) {
             out[i * 64] = EOS;
@@ -7314,7 +7332,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     std::vector<int> rows;
     for (int i = 0; i < n; i++) {  // (a later slot may have paused an earlier one)
         Slot& q = e->sl.at(slots[i]);
-        if ((q.con && !conb(q)) || q.pending < 0 || q.paused || cnt[i]) continue;
+        if ((q.con && !conb(q)) || e->slot_loop(q) || q.pending < 0 || q.paused || cnt[i]) continue;  // ([loop 2c] looped slots never join the batched launch)
         run.push_back(slots[i]);
         int lim;
         rows.push_back(brows(e, q, kb, lim));
