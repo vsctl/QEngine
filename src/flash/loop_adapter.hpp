@@ -21,7 +21,8 @@
 //   - the parse is split out (loop_adapter.cpp) and uses QEngine's SafeTensors + json readers;
 //   - the load-time folds (norm += 1, gate = sigmoid, B *= 0.25, cd_omega clamp) happen at parse,
 //     so they are CPU-unit-testable (tests/loop_adapter_unit.cpp) and the device side only uploads;
-//   - set_flags keeps Strata's host sync for parity; the CUDA-graph path replaces it (phase 2).
+//   - the flags are a device kernel (k_loop_flags, phase 2c) instead of Strata's host-side set_flags +
+//     sync: graph-capturable, and it sees the verify steps' device-side draft tokens too.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>

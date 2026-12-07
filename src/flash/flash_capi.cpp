@@ -814,6 +814,26 @@ struct FE {
         const int th = loop_ovr.thinking >= 0 ? loop_ovr.thinking : loop_thinking;
         return flash::loop_pack_key(p, om, th);
     }
+    // [loop 2c] the effective config of the next start, resolved the same way loop_key does (qe_set_loop's override
+    // first, then the engine's defaults). passes 1 = bypass. thinking 0 = the coda is not gated by </think> (the FE
+    // restores close = -1, every flag 1); thinking 1 = gated (close = the first think id in the history, or none yet).
+    void loop_eff(int& passes, float& omega, int& thinking) const {
+        passes = loop_ovr.passes > 0 ? loop_ovr.passes : loop_passes;
+        if (passes < 1 || passes > loop_passes) passes = loop_passes;  // (qe_set_loop validates; belt and braces)
+        omega = loop_ovr.omega >= 0.f ? loop_ovr.omega : loop_omega;
+        thinking = loop_ovr.thinking >= 0 ? loop_ovr.thinking : loop_thinking;
+    }
+    // [loop 2c] a slot's first-thinking-end position: -1 when the coda is not gated (thinking off), else the first
+    // think id in the conversation's history (INT64_MAX: none yet — the device tracks it from there). The history is
+    // the slot's processed tokens (sl[s].hist), which qe_start_begin finalizes before the first forward.
+    long long loop_close_of(int s, int thinking) const {
+        if (!thinking) return -1;
+        const std::vector<int>& h = sl[s].hist;
+        for (int i = 0; i < (int)h.size(); i++)
+            for (int th : loop_think)
+                if (h[i] == th) return i;
+        return INT64_MAX;
+    }
     static void steer_unkey(long long k, int& vec, int& mode, int& lo, int& hi, float& scale) {
         if (k < 0) { vec = -1; mode = 0; lo = 0; hi = -1; scale = 0.f; return; }
         const uint32_t b = (uint32_t)(k & 0xffffffffu);
@@ -1035,7 +1055,15 @@ struct FE {
     void bind(int s) {
         drain();
         const int b = sl[s].base;
-        job = [&](int r) { W[r]->use_slot(s, b); };
+        if (loop_passes) {  // [loop 2c] the effective config of the bound slot's next forward follows the bind
+            int passes;
+            float omega;
+            int thinking;
+            loop_eff(passes, omega, thinking);
+            job = [&](int r) { W[r]->use_slot(s, b); W[r]->set_loop_cfg(passes, omega, loop_think); };
+        } else {
+            job = [&](int r) { W[r]->use_slot(s, b); };
+        }
         run("bind");
         if (s != cs) {  // the lookup history on the devices belonged to the previous slot
             sl[s].lk_stale = true; sl[s].ck = -1;  // (qfn_confk L3 kept as is: keeping ck would change the server's text vs 1.3.5.9, qfn_fix136 review M2)
@@ -5769,6 +5797,14 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         target = new_conv(nullptr);
     }
     e->hold = nullptr;
+    if (e->loop_passes) {  // [loop 2c] restore the slot's first-thinking-end position from the conversation history
+        int passes;       // (the device tracks it from there; -1 a thinking-off request, INT64_MAX a history without
+        float omega;      // </think> yet). qe_start_begin is a free function: the FE members go through e->.
+        int thinking;
+        e->loop_eff(passes, omega, thinking);
+        const long long close = e->loop_close_of(y, thinking);
+        e->each([&](Worker* w) { w->set_loop_close(y, close); }, "set_loop_close");
+    }
     // [q35-dfl-rev M4] the drafter choice (DFlash2 / MTP picker) belongs to the conversation: kept only for the live end of
     // the slot's own conversation, reset for every other start (a new conversation from a pinned prefix / checkpoint /
     // another slot's rows, or a conversation read back into a slot another one held); every rank at the same point

@@ -421,6 +421,11 @@ void Worker::use_slot(int s, int base) {
             sampling_ = sson_[s];
             CUDA_CHECK(cudaStreamSynchronize(st_));
         }
+        if (loop_close_cur_) {  // [loop 2c] the first-thinking-end position follows the slot (the graphs bake its address)
+            CUDA_CHECK(cudaMemcpyAsync(loop_close_d_ + cur_slot_, loop_close_cur_, 8, cudaMemcpyDeviceToDevice, st_));
+            CUDA_CHECK(cudaMemcpyAsync(loop_close_cur_, loop_close_d_ + s, 8, cudaMemcpyDeviceToDevice, st_));
+            CUDA_CHECK(cudaStreamSynchronize(st_));
+        }
         cur_slot_ = s;
         if (ban_any_) ban_bind(s);  // [tool-choice-ban] the single-sequence heads' slot (stream-ordered, review M1)
         con_ = con_slot_.empty() ? false : con_slot_[s] != 0;

@@ -12,7 +12,6 @@
 namespace flash {
 namespace {
 
-constexpr int kThinkEnd = 248069;  // </think>
 constexpr int kTG = 256;
 
 #define LP_CK(x, err) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { (err) = std::string(#x) + ": " + cudaGetErrorString(e_); return false; } } while (0)
@@ -103,6 +102,7 @@ void LoopAdapter::destroy() {
     core_.clear();
     coda_.clear();
     cd_.clear();
+    cd_file_.clear();
     d_ns_ = d_tmp_ = d_flag_ = nullptr;
     passes_ = 0;
 }
@@ -122,8 +122,8 @@ bool LoopAdapter::load(const LoopAdapterFile& f, int max_tokens, int device, std
     max_tokens_ = max_tokens;
     device_ = device;
     cd_ = f.cd_omega;
+    cd_file_ = f.cd_omega;
     summary_ = f.summary;
-    close_pos_ = INT64_MAX;
     LP_CK(cudaSetDevice(device), err);
     const int hd = hc_ * D_;
 
@@ -159,18 +159,33 @@ bool LoopAdapter::load(const LoopAdapterFile& f, int max_tokens, int device, std
     LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_flag_), static_cast<size_t>(max_tokens) * sizeof(float)), err);
     allocs_.push_back(d_flag_);
     LP_CK(cudaMemset(d_flag_, 0, static_cast<size_t>(max_tokens) * sizeof(float)), err);
-    h_flag_.assign(max_tokens, 0.0f);
     return true;
 }
 
-void LoopAdapter::set_flags(const int* ids, int N, int pos0, cudaStream_t s) {
-    if (pos0 == 0 || pos0 <= close_pos_) close_pos_ = INT64_MAX;   // a new sequence, or a rewind to / before the first </think>
-    for (int t = 0; t < N; ++t) {
-        if (close_pos_ == INT64_MAX && ids[t] == kThinkEnd) close_pos_ = static_cast<int64_t>(pos0) + t;
-        h_flag_[t] = static_cast<int64_t>(pos0) + t >= close_pos_ ? 1.0f : 0.0f;
-    }
-    cudaMemcpyAsync(d_flag_, h_flag_.data(), static_cast<size_t>(N) * sizeof(float), cudaMemcpyHostToDevice, s);
-    cudaStreamSynchronize(s);   // h_flag_ is reused by the next call; phase 2 replaces this with pinned staging for graphs
+// [loop] the after-</think> flags (phase 2c; replaces Strata's host-side set_flags + sync): flag[t] = the token at
+// position pos0 + t is at or after the sequence's first thinking-end token. *close holds that position (INT64_MAX:
+// none yet; -1: a thinking-off request, which keeps every flag at 1). A new sequence or a rewind (pos0 <= *close)
+// resets it. One thread scans at most PFM tokens — negligible next to the layers it precedes; graph-capturable
+// (the tokens / positions / close are device state, the flags land in d_flag_ for k_scale_flag).
+__global__ void k_loop_flags(const int* __restrict__ toks, const int* __restrict__ pos0d, float* __restrict__ flags,
+                             long long* __restrict__ close, const int* __restrict__ think, int nthink, int m) {
+    if (threadIdx.x != 0) return;
+    const long long p0 = pos0d[0];
+    if (p0 <= *close) *close = INT64_MAX;
+    for (int t = 0; t < m; t++)
+        for (int i = 0; i < nthink; i++)
+            if (toks[t] == think[i] && p0 + t < *close) *close = p0 + t;
+    for (int t = 0; t < m; t++) flags[t] = (p0 + t >= *close) ? 1.0f : 0.0f;
+}
+
+void LoopAdapter::flags(const int* toks, const int* pos0d, long long* close, const int* think, int nthink, int m, cudaStream_t s) {
+    k_loop_flags<<<1, 32, 0, s>>>(toks, pos0d, d_flag_, close, think, nthink, m);
+}
+
+void LoopAdapter::set_omega(float om) {
+    cd_ = cd_file_;
+    if (om >= 0.f)
+        for (float& v : cd_) v = om;
 }
 
 void LoopAdapter::mixer(int il, float* h, const float* mprev, int N, cudaStream_t s) {

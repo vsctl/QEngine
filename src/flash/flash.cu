@@ -3011,6 +3011,18 @@ void Worker::alloc_state() {
                 "(%d rows) + %.0f MB device indexer / page tables\n", dev_, loop_qsa_.size(), loop_ws_passes_,
                 (int)(loop_qsa_.size() / loop_ws_passes_), rows_, (double)host_b / 1e9, (double)dev_b / 1048576.0);
     }
+    // [loop 2c] the looped trunk's workspace buffers: the anchor / m_prev residual rows of the extra passes
+    // ([PFM][RW] — the loop runs a whole prefill chunk at once, per-chunk anchor / m_prev, the plan's buffer-sizing
+    // deviation), the device think ids k_loop_flags scans for, and the bound slot's live copy of its first-thinking-end
+    // position (loop_close_d_ [ns] is the per-slot state, allocated after alloc_slots below; use_slot swaps the two).
+    if (loop_ws_passes_ > 0) {
+        loop_anchor_ = (float*)dalloc((size_t)PFM * RW * 4);
+        loop_mprev_ = (float*)dalloc((size_t)PFM * RW * 4);
+        loop_think_d_ = (int*)dalloc((size_t)kLoopThinkMax * 4);
+        loop_close_cur_ = (long long*)dalloc(8);
+        const long long none = INT64_MAX;
+        CUDA_CHECK(cudaMemcpy(loop_close_cur_, &none, 8, cudaMemcpyHostToDevice));
+    }
     stepc_ = (unsigned*)dalloc(4);
     if (p_.pp()) {  // pipeline stage: the decode rows' hand-off staging (prefill rows go straight into the batch R)
         pp_din_ = (float*)dalloc((size_t)MAXM * RW * 4);   // (batched steps: up to MAXM rows of a sequence group)
@@ -3601,6 +3613,12 @@ void Worker::alloc_state() {
         if (!idx_gk_) CUDA_CHECK(cudaFuncSetAttribute(k_idx_local<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kb));
     }
     alloc_slots();  // recurrent state of the other sequence slots (flash_seq.cu), before the expert budget
+    if (loop_ws_passes_ > 0) {  // [loop 2c] the per-slot first-thinking-end positions (INT64_MAX: none yet; the FE
+        const int nsl = num_slots();   // restores a resumed conversation's, set_loop_close writes; use_slot swaps)
+        loop_close_d_ = (long long*)dalloc((size_t)nsl * 8);
+        std::vector<long long> hc(nsl, INT64_MAX);
+        CUDA_CHECK(cudaMemcpy(loop_close_d_, hc.data(), (size_t)nsl * 8, cudaMemcpyHostToDevice));
+    }
     const double mem_w1 = wbytes_ / 1e9;
     load_deferred_groups();
     if (env_int("FLASH_MEM_SPLIT", 0))
@@ -7740,6 +7758,36 @@ void Worker::set_no_lookup(int slot, bool off) {
     CUDA_CHECK(cudaSetDevice(dev_));
     const int v = off ? 1 : 0;
     CUDA_CHECK(cudaMemcpyAsync(nolk_d_ + slot, &v, 4, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+}
+
+// [loop 2c] the effective loop config of the bound slot's next forward (the FE pushes it at start and at every bind,
+// like set_sampling). passes 1 = bypass = the stock path; 2..T run the extra recurrent passes. omega -1 keeps the file's
+// per-layer meta.cd_omega (loop_.set_omega), a value replaces every layer's. think: the thinking-end ids k_loop_flags
+// scans for (the tokenizer's </think> by default). The omega is stored for the decode / spec graph keys (k_scale_flag
+// bakes it at capture); the think ids go to the device once per push (a few ints).
+void Worker::set_loop_cfg(int passes, float omega, const std::vector<int>& think) {
+    if (!loop_.passes()) return;  // no adapter loaded: every path is stock
+    CUDA_CHECK(cudaSetDevice(dev_));
+    loop_pass_ = passes < 1 ? 1 : passes;
+    loop_omega_ = omega;
+    loop_.set_omega(omega);
+    const int n = std::min<int>((int)think.size(), kLoopThinkMax);
+    if (loop_think_d_ && n > 0)
+        CUDA_CHECK(cudaMemcpyAsync(loop_think_d_, think.data(), (size_t)n * 4, cudaMemcpyHostToDevice, st_));
+    loop_think_n_ = n > 0 ? n : 1;
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+}
+
+// [loop 2c] a slot's first-thinking-end position (INT64_MAX: none yet; -1: a thinking-off request, every flag 1). The
+// device tracks it from there (k_loop_flags); the FE restores it from the conversation history at start. Written to the
+// slot's state and, when it is the bound slot, to its live copy (the graphs bake loop_close_cur_'s address).
+void Worker::set_loop_close(int slot, long long close) {
+    if (!loop_close_d_) return;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    CUDA_CHECK(cudaMemcpyAsync(loop_close_d_ + slot, &close, 8, cudaMemcpyHostToDevice, st_));
+    if (slot == cur_slot_ && loop_close_cur_)
+        CUDA_CHECK(cudaMemcpyAsync(loop_close_cur_, &close, 8, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
 }
 

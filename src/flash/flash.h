@@ -132,6 +132,9 @@ constexpr int PFM = 512;               // rows per prefill chunk
 // rows of one prefill collective (all-reduce + HC on own rows + row all-gather) at most: a collective covers whole
 // mixer chunks (FLASH_ARU, default 2 chunks), the MoE half runs per collective unit (prefill-r2)
 constexpr int ARU_MAX = 2 * PFM;
+// [loop 2c] capacity of the device think-id array (loop_think_d_): the thinking-end ids k_loop_flags scans for (the
+// tokenizer's </think> by default; QE_LOOP_CD_THINK_IDS can list more). set_loop_cfg clamps to this.
+constexpr int kLoopThinkMax = 64;
 // [qfn-p1-stage] FLASH_PF_STAGE_MIN default (Worker::pfs_min_rows): batches of >= this many rows (and 2+ mixer chunks)
 // stage their host-backed expert groups by the copy engine instead of reading them zero-copy inside the MoE kernels.
 // kPfStageMin (was 2048) with peer access when the ring holds every layer's host-backed groups (3 cards: appends of 1024-2047
@@ -610,6 +613,13 @@ public:
     // state land with the forward wiring; until then the weights sit on the card unused.
     LoopAdapter& loop() { return loop_; }
     const LoopAdapter& loop() const { return loop_; }
+    // [loop 2c] the effective loop config of the bound slot's next forward (the FE pushes it at start and at every
+    // bind, like the sampling parameters): passes (1 = bypass = the stock path, 2..T the extra recurrent passes),
+    // omega (-1: the file's per-layer meta.cd_omega, else replaces all of them) and the thinking-end ids (default:
+    // the tokenizer's </think>). set_loop_close gives a slot's first-thinking-end position (INT64_MAX: none yet,
+    // -1: a thinking-off request); the device tracks it from there (k_loop_flags), the swap rides use_slot.
+    void set_loop_cfg(int passes, float omega, const std::vector<int>& think);
+    void set_loop_close(int slot, long long close);
     // pipeline stages (Plan::pp): where the next call (forward / prefill / prefill_batch / batch_launch) takes the residual
     // rows [m][RW] from (in, ignored on the first stage) and puts its own (out, ignored on the last stage). Each is pinned
     // host memory (host staging: D2H + H2D) or the consumer stage's receive buffer on its card (P2P, pp_rx: one copy); in
@@ -1711,6 +1721,23 @@ private:
     int loop_ws_passes_ = 0;
     // [loop] the extra passes' QSA rows (alloc_state; their kvb_ entries + kb indices are set in alloc_slots)
     std::vector<LoopQsa> loop_qsa_;
+    // [loop 2c] the looped trunk: the effective config of the bound slot's next forward (the FE pushes it at start and
+    // at every bind; 1 = bypass = the stock path), the anchor / m_prev residual rows of the looped forward ([PFM][RW],
+    // alloc_state), the per-slot first-thinking-end positions (loop_close_d_ [ns], INT64_MAX: none yet, -1: a
+    // thinking-off request — every flag 1) and its live copy for the bound slot (loop_close_cur_, swapped by use_slot:
+    // the graphs bake its address, the contents follow the slot), the device think ids and the kvmap override the
+    // looped QSA passes read through (the LoopQsa page table: all -1, kv_rowp reads the host rows)
+    int loop_pass_ = 1;
+    float loop_omega_ = -1.f;  // [loop 2c] the effective coda omega of the bound slot's next forward (-1: the file's
+                               // per-layer meta.cd_omega); set_loop_cfg stores it, the decode / spec graph keys on it
+                               // (k_scale_flag bakes it at capture)
+    float* loop_anchor_ = nullptr;
+    float* loop_mprev_ = nullptr;
+    long long* loop_close_d_ = nullptr;
+    long long* loop_close_cur_ = nullptr;
+    int* loop_think_d_ = nullptr;
+    int loop_think_n_ = 1;
+    const KvMap* kv_ovr_ = nullptr;
     std::atomic<unsigned long long> ss_want_{0};  // (set by the driver thread: ss_release)
     unsigned long long ss_taken_ = 0;
     bool ss_on_ = false;
@@ -1928,7 +1955,7 @@ private:  // block unions of the prefill attention row groups (flash_pfq.cuh k_q
     size_t ec_ibound_ = (size_t)-1;  // KV streaming: indexer-key bytes per array in use (expert-cache slots above)
     void kv_need(Layer& L, int m, const int* pos0, const int* rpos, const int* rbase, int* psel = nullptr);  // no-selection rows
     void kvs_set_pe(int pe);
-    KvMap kvmap(const Layer& L) const { return kvs_ ? L.kvp.m : KvMap(); }
+    KvMap kvmap(const Layer& L) const { return kv_ovr_ ? *kv_ovr_ : (kvs_ ? L.kvp.m : KvMap()); }  // [loop 2c] the looped QSA passes read their LoopQsa rows through the override
     Comm comm_;
     CommCounters ctr_;
     cudaStream_t st_ = nullptr;
