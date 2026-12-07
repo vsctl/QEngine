@@ -22,8 +22,15 @@ ARG CUDA_ARCHS="86;89;120"
 # below; the engine build.sh scripts are NOT routed through ccache — see their RUNs). The build id
 # (git hash) is stamped in a later step — see the QE_GIT_HASH RUN — so it no longer appears in any
 # expensive command and cannot invalidate these layers.
-RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ ccache \
-    && rm -rf /var/lib/apt/lists/*
+# apt cache mounts: the package lists and .deb archives live in a buildah cache (id=qengine-apt), so they
+# survive layer invalidation — a rebuild after a source edit installs from the cache instead of re-downloading
+# (fully offline once any networked build has populated them). apt-get update tolerates being offline (it keeps
+# the cached lists); the old `rm -rf /var/lib/apt/lists/*` is gone because the mount keeps the lists out of the
+# image layer anyway, and running it would wipe the cache for the next build.
+RUN --mount=type=cache,target=/var/cache/apt/archives,id=qengine-apt \
+    --mount=type=cache,target=/var/lib/apt/lists,id=qengine-apt-lists \
+    apt-get update || echo "[warn] apt-get update failed (offline?); using cached lists" >&2; \
+    apt-get install -y --no-install-recommends cmake ninja-build g++ ccache
 ENV CCACHE_DIR=/root/.ccache CCACHE_MAXSIZE=12G CCACHE_BASEDIR=/src CCACHE_NOHASHDIR=1
 WORKDIR /src
 COPY CMakeLists.txt ./
@@ -93,17 +100,23 @@ RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/dsv4data \
 FROM nvidia/cuda:${CUDA_VERSION}-base-${UBUNTU} AS runtime
 ARG VISION=1
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/var/cache/apt/archives,id=qengine-apt \
+    --mount=type=cache,target=/var/lib/apt/lists,id=qengine-apt-lists \
+    apt-get update || echo "[warn] apt-get update failed (offline?); using cached lists" >&2; \
+    apt-get install -y --no-install-recommends python3 python3-venv
 ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 RUN python3 -m venv /opt/venv
 COPY requirements.txt /tmp/requirements.txt
 # server deps first (small), then the vision-only packages in their own layer
-RUN grep -vE '^(torch|pillow|safetensors)==' /tmp/requirements.txt > /tmp/req-core.txt \
-    && pip install -r /tmp/req-core.txt
-RUN if [ "$VISION" = "1" ]; then \
-      pip install --index-url "$TORCH_INDEX" $(grep -E '^torch==' /tmp/requirements.txt | sed 's/ *#.*//') \
-      && pip install $(grep -E '^(pillow|safetensors)==' /tmp/requirements.txt | sed 's/ *#.*//'); \
+# pip cache mount (id=qengine-pip): PIP_NO_CACHE_DIR is unset for these installs so pip writes its wheel/http
+# cache into the mount; a rebuild reuses it instead of re-downloading torch & friends.
+RUN --mount=type=cache,target=/root/.cache/pip,id=qengine-pip \
+    grep -vE '^(torch|pillow|safetensors)==' /tmp/requirements.txt > /tmp/req-core.txt \
+    && env -u PIP_NO_CACHE_DIR pip install -r /tmp/req-core.txt
+RUN --mount=type=cache,target=/root/.cache/pip,id=qengine-pip \
+    if [ "$VISION" = "1" ]; then \
+      env -u PIP_NO_CACHE_DIR pip install --index-url "$TORCH_INDEX" $(grep -E '^torch==' /tmp/requirements.txt | sed 's/ *#.*//') \
+      && env -u PIP_NO_CACHE_DIR pip install $(grep -E '^(pillow|safetensors)==' /tmp/requirements.txt | sed 's/ *#.*//'); \
     fi
 
 WORKDIR /app
@@ -133,11 +146,15 @@ COPY --from=build /src/inklingout/ ./build_srv/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
 # the DSV4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
 RUN for d in build_dsv4 build_gptoss build_srv; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
-RUN if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
+# This RUN sits AFTER `COPY server`, so any server/ edit re-runs it — the cache mounts (shared id=qengine-apt
+# with the other apt RUNs) let it install libcublas from the cache, offline, instead of re-downloading.
+RUN --mount=type=cache,target=/var/cache/apt/archives,id=qengine-apt \
+    --mount=type=cache,target=/var/lib/apt/lists,id=qengine-apt-lists \
+    if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
        || [ -f build_srv/libqinkling.so ]; then \
-      apt-get update && apt-get install -y --no-install-recommends \
-        "libcublas-$(echo "$CUDA_VERSION" | cut -d. -f1-2 | tr . -)" \
-      && rm -rf /var/lib/apt/lists/*; \
+      apt-get update || echo "[warn] apt-get update failed (offline?); using cached lists" >&2; \
+      apt-get install -y --no-install-recommends \
+        "libcublas-$(echo "$CUDA_VERSION" | cut -d. -f1-2 | tr . -)"; \
     fi
 # included activation-steering vectors (refusal_projection, Flash-Next only); loaded only with QE_STEERING != 0 (vectors/README.md)
 COPY vectors ./vectors
