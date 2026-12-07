@@ -8306,7 +8306,7 @@ void Worker::run_cached(std::map<long long, cudaGraphExec_t>& cache, long long k
     if (cph_ && cp_peer_ && g_cp_pace.load(std::memory_order_relaxed)) { fn(); xb_keep(false); return; }  // [cp-pace] (host-paced layers)
     if (part_on_) { fn(); xb_keep(false); return; }  // [q4cp-smres] (C worker in its green partition: no graphs there)
     if (lp_on()) { fn(); xb_keep(false); return; }  // logprobs: the prompt of such a slot runs eagerly (its buffer is per slot)
-    if (looped()) { fn(); xb_keep(false); return; }  // [loop 2c] a looped prefill runs eagerly until 2c-4 keys the graphs on the loop config (the batched prefill graphs are another key space: loop slots never reach them, the FE's refusal)
+    if (looped()) { fn(); xb_keep(false); return; }  // [loop 2c-4] a looped prefill stays eager in v1 (the plan's phase-3 item; the batched prefill graphs are another key space loop slots never reach): the looped decode / spec graphs live in lgraph_, keyed by the loop config
     // a key whose graph is larger than the whole graph budget (inst_graph, review F2) is not captured again
     if (graphs && !gbig_keys_.empty() && gbig_keys_.count(xk)) { fn(); xb_keep(false); return; }
     // prefill-side caches (prompt-shaped keys): every call is counted and stamps its key; a key is captured only when
@@ -11434,18 +11434,28 @@ void Worker::spec_launch(int k, bool lookup) {
         sel_on_ = spos_ + kv + kd + 2 > IDX_BUDGET + IDX_R - 1;
         static const bool graphs = env_int("FLASH_GRAPH", 1);
         dfl_mode_ = mode;
-        if (!graphs || looped()) {  // [loop 2c] a looped verify runs eagerly until 2c-4 keys the graphs on the loop config
+        if (!graphs) {
             spec_body(kv, false, kd);
         } else {
-            const long long key = (1LL << 40) | ((long long)sampling_ << 20) | ((long long)sel_on_ << 16) | ((long long)mode << 24) |
-                                  ((long long)kv << 8) | kd;
-            cudaGraphExec_t& ge = cgraph_[key];
+            // [loop 2c-4] the looped DFlash2 verify graph: keyed by the loop config (T, omega and the think-id count
+            // bake at capture); a bypass step keeps the stock cgraph_ key
+            cudaGraphExec_t* gep;
+            const char* kind;
+            if (looped()) {
+                gep = &lgraph_[flash::loop_graph_key(2, sampling_, sel_on_, kv, (mode << 7) | kd, loop_pass_, loop_omega_, loop_think_n_)];
+                kind = "spec-dfl-loop";
+            } else {
+                gep = &cgraph_[(1LL << 40) | ((long long)sampling_ << 20) | ((long long)sel_on_ << 16) | ((long long)mode << 24) |
+                               ((long long)kv << 8) | kd];
+                kind = "spec-dfl";
+            }
+            cudaGraphExec_t& ge = *gep;
             if (!ge && !graph_skip() && !graph_refused(&ge)) {
                 cudaGraph_t g;
                 CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
                 spec_body(kv, false, kd);
                 CUDA_CHECK(cudaStreamEndCapture(st_, &g));
-                inst_graph(&ge, g, "spec-dfl");
+                inst_graph(&ge, g, kind);
                 CUDA_CHECK(cudaGraphDestroy(g));
             }
             // [q35-dfl-rev L9] own events when the ahead ring may have left ev0_ / ev1_ pointing into it
@@ -11481,18 +11491,29 @@ void Worker::spec_launch(int k, bool lookup) {
     ht_spec_ = false;
     if (ht) ht_tl_[1] = ht_now();
     static const bool graphs = env_int("FLASH_GRAPH", 1);
-    if (!graphs || looped()) {  // [loop 2c] a looped verify runs eagerly until 2c-4 keys the graphs on the loop config
+    if (!graphs) {
         sel_on_ = sp + k + kc + 2 > IDX_BUDGET + IDX_R - 1;  // (as the graph path; qfn_confk review L5: eager conf-off steps kept a stale value)
         spec_body(k, lookup);
     } else {
         sel_on_ = sp + k + kc + 2 > IDX_BUDGET + IDX_R - 1;  // verify rows and the draft chain of this step
-        cudaGraphExec_t& ge = sgraph_[sampling_][sel_on_][lookup][k];
+        // [loop 2c-4] the looped verify graph: keyed by the loop config (T, omega and the think-id count bake at
+        // capture); a bypass step keeps the stock sgraph_ array (full speed for direct answers)
+        cudaGraphExec_t* gep;
+        const char* kind;
+        if (looped()) {
+            gep = &lgraph_[flash::loop_graph_key(1, sampling_, sel_on_, k, lookup ? 1 : 0, loop_pass_, loop_omega_, loop_think_n_)];
+            kind = "spec-loop";
+        } else {
+            gep = &sgraph_[sampling_][sel_on_][lookup][k];
+            kind = "spec";
+        }
+        cudaGraphExec_t& ge = *gep;
         if (!ge && !graph_skip() && !graph_refused(&ge)) {
             cudaGraph_t g;
             CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
             spec_body(k, lookup);
             CUDA_CHECK(cudaStreamEndCapture(st_, &g));
-            inst_graph(&ge, g, "spec");  // OOM: drops every cached graph and retries, else no graph (flash_seq.cu)
+            inst_graph(&ge, g, kind);  // OOM: drops every cached graph and retries, else no graph (flash_seq.cu)
             CUDA_CHECK(cudaGraphDestroy(g));
         }
         if (!ev0_) { CUDA_CHECK(cudaEventCreate(&ev0_)); CUDA_CHECK(cudaEventCreate(&ev1_)); }
@@ -11516,7 +11537,7 @@ void Worker::spec_launch_con(int kv, int kd) {
     ec_tick(spos_ + 2 * std::max(kv, kd) + 2, 0);
     static const bool graphs = env_int("FLASH_GRAPH", 1);
     sel_on_ = spos_ + 2 * std::max(kv, kd) + 2 > IDX_BUDGET + IDX_R - 1;
-    if (!graphs || lp_on() || looped()) {  // (logprobs: the copy's host buffer is per slot, the graphs are not; [loop 2c] a looped verify runs eagerly until 2c-4)
+    if (!graphs || lp_on() || looped()) {  // (logprobs: the copy's host buffer is per slot, the graphs are not; [loop 2c-4] a constrained looped step stays eager in v1: con + loop is rare and the mask is per step)
         spec_body(kv, false, kd);
         return;
     }
@@ -11745,11 +11766,24 @@ void Worker::forward(const int* tokens, int pos, int m, const bf16* ple_rows, in
     pp_in_rows(pp_din_, m);  // pipeline stage after the first: the previous stage's rows
     static const bool graphs = env_int("FLASH_GRAPH", 1);
     // a grammar-constrained forward (--mtp-k 0: structured output, the thinking budget's forced close) runs eagerly: the
-    // graphs are keyed without the mask, so a graph captured unconstrained would replay without it. A looped forward
-    // runs eagerly the same way until 2c-4 keys the graphs on the loop config (a looped capture would replay for a
-    // bypass request and a stock capture for looped)
-    if (!graphs || dump_ || con_ || looped()) {
+    // graphs are keyed without the mask, so a graph captured unconstrained would replay without it
+    if (!graphs || dump_ || con_) {
         body(m);
+    } else if (looped()) {
+        // [loop 2c-4] the looped decode graph: keyed by the loop config (T, omega and the think-id count bake at
+        // capture — the trunk's pass loop, k_scale_flag's and k_loop_flags' arguments); a bypass request keeps the
+        // stock graph_ array (full speed for direct answers) and never replays this
+        const long long key = flash::loop_graph_key(0, sampling_, sel_on_, m, 0, loop_pass_, loop_omega_, loop_think_n_);
+        cudaGraphExec_t& gm = lgraph_[key];
+        if (!gm && !graph_skip() && !graph_refused(&gm)) {
+            cudaGraph_t g;
+            CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+            body(m);
+            CUDA_CHECK(cudaStreamEndCapture(st_, &g));
+            inst_graph(&gm, g, "decode-loop");
+            CUDA_CHECK(cudaGraphDestroy(g));
+        }
+        if (!(gm && launch_graph(gm))) body(m);
     } else {
         cudaGraphExec_t& gm = graph_[sampling_][sel_on_][m];
         if (!gm && !graph_skip() && !graph_refused(&gm)) {

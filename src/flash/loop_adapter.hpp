@@ -70,6 +70,26 @@ inline std::string loop_key_tag(long long k) {
     return b;
 }
 
+// [loop 2c-4] the looped CUDA graph's key: the family + the standard shape parts + the loop config the capture
+// bakes — T (the trunk's host-side pass loop), omega (k_scale_flag's kernel argument; < 0: the file's per-layer
+// meta.cd_omega, packed as 0xffffffff like loop_pack_key) and nthink (k_loop_flags' kernel argument). The think
+// ids themselves are device state (loop_think_d_'s contents follow the bind), so they need no key part; their
+// count is baked and does. Families: 0 decode (rows = m, extra unused), 1 spec (rows = k, extra = lookup),
+// 2 spec-dfl (rows = kv, extra = (mode << 7) | kd). Layout: [31:0] omega bits, [38:32] nthink, [41:39] T,
+// [49:42] extra, [55:50] rows, [56] sel_on, [57] sampling, [59:58] family. Always >= 0.
+inline long long loop_graph_key(int family, bool sampling, bool sel_on, int rows, int extra, int T, float omega, int nthink) {
+    uint32_t ob = 0xffffffffu;
+    if (omega >= 0.f) memcpy(&ob, &omega, 4);
+    return ((long long)(uint32_t)ob) |
+           ((long long)(nthink & 0x7f) << 32) |
+           ((long long)(T & 7) << 39) |
+           ((long long)(extra & 0xff) << 42) |
+           ((long long)(rows & 63) << 50) |
+           ((long long)(sel_on ? 1 : 0) << 56) |
+           ((long long)(sampling ? 1 : 0) << 57) |
+           ((long long)(family & 3) << 58);
+}
+
 // bf16 -> fp32 by bit shift (the adapter's tensors are BF16; the kernels are fp32)
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n);
 

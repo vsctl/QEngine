@@ -620,10 +620,12 @@ public:
     // -1: a thinking-off request); the device tracks it from there (k_loop_flags), the swap rides use_slot.
     void set_loop_cfg(int passes, float omega, const std::vector<int>& think);
     void set_loop_close(int slot, long long close);
-    // [loop 2c] whether the bound slot's next forward runs the looped trunk (the adapter is loaded and the effective
-    // passes >= 2). The graph keys do not carry the loop config until 2c-4, so these forwards run eagerly: a looped
-    // capture is never replayed for a bypass request and a stock capture never replays looped (the batched trunks
-    // carry no loop branch: looped slots step alone and prefill in single chunks, the FE's refusal).
+    // [loop 2c-4] whether the bound slot's next forward runs the looped trunk (the adapter is loaded and the effective
+    // passes >= 2). The looped decode / spec graphs live in lgraph_, keyed by the loop config (loop_graph_key: T,
+    // omega and the think-id count bake at capture); a bypass request keeps the stock graph arrays at full speed, and
+    // a looped capture is never replayed for it. Looped prefill and constrained steps run eagerly in v1 (the plan's
+    // phase-3 items). The batched trunks carry no loop branch: looped slots step alone and prefill in single chunks,
+    // the FE's refusal (qe_step_batch / qe_prefill_more_slot).
     bool looped() const { return loop_.passes() >= 2 && loop_pass_ >= 2; }
     // pipeline stages (Plan::pp): where the next call (forward / prefill / prefill_batch / batch_launch) takes the residual
     // rows [m][RW] from (in, ignored on the first stage) and puts its own (out, ignored on the last stage). Each is pinned
@@ -1287,6 +1289,10 @@ private:
     void lp_done(int m, int n, const int* map, const H4Ws* ws, int R);
     float* lpdbg_d_ = nullptr;         // FLASH_LP_CHECK=1 (debug): the raw rows too, for qe_logits_read (full-row check)
     std::map<long long, cudaGraphExec_t> cgraph_;  // constrained step graphs (sampling, selection, kv, kd)
+    // [loop 2c-4] the looped decode / spec graphs (loop_graph_key: family + shape + T, omega, think-id count): a
+    // looped capture is never replayed for a bypass request and a stock capture never replays looped. graph_list
+    // carries them, so the budget, eviction and teardown cover them like cgraph_'s.
+    std::map<long long, cudaGraphExec_t> lgraph_;
     SampleParams* spslot_ = nullptr;  // per slot (device): the bound slot's live copy is sp_
     std::vector<char> sson_;          // per slot: sampling on (temperature > 0)
     std::vector<int> stopk_;          // [q35-h4samp] per slot: its top_k (host mirror of set_sampling, kTopK = none)

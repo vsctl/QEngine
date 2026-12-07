@@ -461,7 +461,7 @@ void Worker::graph_list(const cudaGraphExec_t* keep, std::vector<std::pair<unsig
         for (auto& a : gs.mg) for (auto& b : a) for (auto& c : b) d(c);
         for (auto& a : gs.sg) for (auto& b : a) for (auto& c : b) for (auto& x : c) d(x);
     }
-    for (auto* c : {&cgraph_, &bgraphs_}) for (auto& kv : *c) d(kv.second);
+    for (auto* c : {&cgraph_, &bgraphs_, &lgraph_}) for (auto& kv : *c) d(kv.second);  // ([loop 2c-4] the looped decode / spec graphs)
     tier = 0;  // prefill side
     for (auto& gs : gstash_) for (auto* c : {&gs.pg, &gs.pbg}) for (auto& kv : *c) d(kv.second);
     for (auto* c : {&pgraphs_, &pbgraphs_, &pmgraphs_}) for (auto& kv : *c) d(kv.second);

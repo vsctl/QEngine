@@ -231,6 +231,29 @@ int main() {
         EXPECT(flash::loop_key_tag(k1) != flash::loop_key_tag(k2));
     }
 
+    // ---- [loop 2c-4] loop_graph_key: the looped graph cache's key — every part the capture bakes changes it
+    {
+        const long long d0 = flash::loop_graph_key(0, false, false, 1, 0, 2, -1.f, 1);
+        EXPECT(d0 > 0);  // never the -1 sentinel family
+        EXPECT(d0 == flash::loop_graph_key(0, false, false, 1, 0, 2, -2.5f, 1));  // any omega < 0: the file's default
+        EXPECT(d0 != flash::loop_graph_key(0, false, false, 1, 0, 3, -1.f, 1));  // T
+        EXPECT(d0 != flash::loop_graph_key(0, false, false, 1, 0, 2, 0.5f, 1));  // omega
+        EXPECT(d0 != flash::loop_graph_key(0, false, false, 1, 0, 2, -1.f, 2));  // think-id count
+        EXPECT(d0 != flash::loop_graph_key(0, false, false, 2, 0, 2, -1.f, 1));  // rows
+        EXPECT(d0 != flash::loop_graph_key(0, true, false, 1, 0, 2, -1.f, 1));   // sampling
+        EXPECT(d0 != flash::loop_graph_key(0, false, true, 1, 0, 2, -1.f, 1));   // selection
+        EXPECT(d0 != flash::loop_graph_key(1, false, false, 1, 0, 2, -1.f, 1));  // family: spec
+        EXPECT(d0 != flash::loop_graph_key(2, false, false, 1, 1, 2, -1.f, 1));  // family: spec-dfl, extra
+        // the spec / dfl extra parts (lookup; mode + kd) stay apart too
+        EXPECT(flash::loop_graph_key(1, false, false, 3, 1, 2, -1.f, 1) != flash::loop_graph_key(1, false, false, 3, 0, 2, -1.f, 1));
+        EXPECT(flash::loop_graph_key(2, false, false, 5, (1 << 7) | 4, 2, -1.f, 1) != flash::loop_graph_key(2, false, false, 5, 4, 2, -1.f, 1));
+        // every key of the space stays a positive long long (the graph caches key on it)
+        for (int fam = 0; fam < 3; fam++)
+            for (int T = 2; T <= 3; T++)
+                for (int n = 1; n <= 64; n++)
+                    EXPECT(flash::loop_graph_key(fam, n & 1, (n >> 1) & 1, n % 33, (n >> 3) & 0xff, T, (n % 3) ? 0.25f * n : -1.f, n) > 0);
+    }
+
     // ---- T=3 parses the same file (it carries pass_1 and pass_2)
     {
         LoopAdapterFile f;
