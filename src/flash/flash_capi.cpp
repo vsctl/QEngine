@@ -4366,8 +4366,9 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         std::string ids;
         for (size_t i = 0; i < e->loop_think.size(); i++) ids += (i ? ", " : "") + std::to_string(e->loop_think[i]);
         char lb[900];
-        std::snprintf(lb, sizeof lb,
-                      "{\"passes\": %d, \"core\": [%d, %d), \"coda\": \"%s\", \"cd_omega\": %s, \"cd_thinking\": %d, "
+        std::snprintf(lb, sizeof lb,  // the half-open core range goes as a string: [12, 28) is not JSON, and
+                                       // loop_info() answers {} on a malformed document (found by 2c-7's test)
+                      "{\"passes\": %d, \"core\": \"[%d, %d)\", \"coda\": \"%s\", \"cd_omega\": %s, \"cd_thinking\": %d, "
                       "\"think_ids\": [%s], \"max_rows\": %d, \"bypass_effort_off\": %s, \"file\": \"%s\"}",
                       lp, e->loop_file.core_start, e->loop_file.core_end, e->loop_file.coda.c_str(), om.c_str(),
                       e->loop_thinking, ids.c_str(), e->loop_rows,

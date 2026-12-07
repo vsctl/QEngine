@@ -499,6 +499,33 @@ def bad_param(body, stop_key, keys):
     return None
 
 
+def loop_passes_of(gen, body):
+    """The request's loop_passes: None (it sends none: the engine's default, or the thinking-off auto-bypass), or an
+    int 1..T for qe_set_loop. ValueError: a value this server cannot honour (not an int, outside 1..T, or no looped
+    adapter loaded) - the handlers answer it with a 400; the engine would ignore or clamp it silently."""
+    v = body.get("loop_passes")
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ValueError("loop_passes must be an integer")
+    t = (getattr(gen, "loop", None) or {}).get("passes", 0)
+    if t < 2:
+        raise ValueError("loop_passes needs the looped adapter: start the server with --loop-adapter")
+    if v < 1 or v > t:
+        raise ValueError(f"loop_passes must be 1..{t} (1 = bypass = the stock path)")
+    return v
+
+
+def loop_cfg_of(g, p):
+    """(passes, omega, thinking) for e.set_loop of one request's params: the request's validated loop_passes, else a
+    thinking-off auto-bypass (the file's bypass_effort_off - Strata's host maps a direct request to passes 1), else 0 =
+    the engine's default. omega / thinking -1: the engine defaults (--loop-cd-omega / --loop-cd-thinking)."""
+    lp = p.get("loop_passes")
+    if lp is None and not p.get("thinking", True) and (getattr(g, "loop", None) or {}).get("bypass_effort_off"):
+        lp = 1
+    return lp or 0, -1.0, -1
+
+
 def context_line(asked, e):
     """The start-up line of the context: requested (--max-ctx), the KV pool and the context served per conversation
     (/v1/models max_model_len, /props n_ctx, the request length check). The served one is never above the pool: a
@@ -1104,6 +1131,8 @@ class Admission:
         for j in self.g.queue:
             if j.est is None or now - j.t_est > 0.5:
                 e.set_steering(*j.p.get("steering_sel", STEER_DEFAULT))  # (cached states are keyed by it)
+                if hasattr(e, "set_loop"):  # [loop] the probe matches conversations by the loop config too
+                    e.set_loop(*loop_cfg_of(self.g, j.p))
                 j.est = len(j.ids) - e.probe_cached(j.ids)
                 j.t_est = now
 
@@ -2973,6 +3002,8 @@ class Job:
         self.t0 = time.time()
         g.metrics.prefill_start(self)
         e.set_steering(*p.get("steering_sel", STEER_DEFAULT))  # this request's steering (keys the cached prefixes)
+        if hasattr(e, "set_loop"):  # [loop] this request's loop config (global like steering, consumed at this start)
+            e.set_loop(*loop_cfg_of(g, p))
         self.slot = e.start_begin(self.ids, g.args.mtp_k, self.affinity, g.system_end(self.ids),
                                   getattr(self.ids, "mm", None))
         flag = getattr(self.cancelled, "flag", None)
@@ -4541,6 +4572,11 @@ def build_app(gen: Generator, args):
         except ValueError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
                                            "param": "steering"}}, status_code=400)
+        try:
+            loop_passes = loop_passes_of(gen, body)
+        except ValueError as ex:
+            return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error",
+                                           "param": "loop_passes"}}, status_code=400)
         t_pr0 = time.time()
         try:
             ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
@@ -4566,7 +4602,8 @@ def build_app(gen: Generator, args):
                   "max_tokens": body.get("max_completion_tokens") or body.get("max_tokens"),
                   "stop": [stop] if isinstance(stop, str) else stop,
                   "ignore_eos": bool(body.get("ignore_eos")),  # benchmarks (vllm bench serve --ignore-eos)
-                  "grammar": grammar, "tool_choice": tchoice, "steering_sel": steer, "think_budget": budget,
+                  "grammar": grammar, "tool_choice": tchoice, "steering_sel": steer, "loop_passes": loop_passes,
+                  "think_budget": budget,
                   "think_budget_src": budget_src,
                   "presence_penalty": body.get("presence_penalty"), "frequency_penalty": body.get("frequency_penalty"),
                   "thinking": reply_thinking(gen, ids, kw),
@@ -4765,6 +4802,11 @@ def build_app(gen: Generator, args):
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
                                 status_code=400)
         try:
+            loop_passes = loop_passes_of(gen, body)
+        except ValueError as ex:
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
+                                status_code=400)
+        try:
             msgs = anthropic_to_messages(body)
             prev = dict(msgs[-1]) if msgs else None  # before prompt() rewrites image parts
             ids, aff = gen.prompt(msgs, tools, kw, body.get("metadata"), track=True,
@@ -4783,7 +4825,7 @@ def build_app(gen: Generator, args):
                   "top_k": body.get("top_k"), "max_tokens": body.get("max_tokens"),
                   "ignore_eos": bool(body.get("ignore_eos")),  # benchmarks (as /v1/chat/completions)
                   "stop": [stop] if isinstance(stop, str) else stop, "grammar": grammar, "tool_choice": tchoice,
-                  "steering_sel": steer, "think_budget": budget,
+                  "steering_sel": steer, "loop_passes": loop_passes, "think_budget": budget,
                   "think_budget_src": budget_src,
                   "presence_penalty": body.get("presence_penalty"), "frequency_penalty": body.get("frequency_penalty"),
                   "thinking": reply_thinking(gen, ids, kw),
@@ -5190,8 +5232,9 @@ def parse_args(argv=None):
                          "sha256 are cited in src/flash/loop_adapter.hpp). The engine loads it at start and refuses "
                          "the start on a file that does not fit the model's dims")
     g.add_argument("--loop-passes", type=int, default=None,
-                    help="default loop passes per request (2 or 3; a request's loop_passes overrides; 1 = bypass = "
-                         "the stock path)")
+                    help="the engine's default loop passes (2 or 3; the file holds both) and the cap for a request's "
+                         "loop_passes override (1..this; a request's 1 = bypass = the stock path, bit-identical output). "
+                         "A thinking-off request bypasses the loop when the file's bypass_effort_off is set")
     g.add_argument("--loop-cd-omega", type=float, default=None,
                     help="coda LoRA strength for requests that send none (-1: the file's per-layer values)")
     g.add_argument("--loop-cd-thinking", type=int, default=None,

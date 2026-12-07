@@ -1,7 +1,10 @@
 // CPU mock of the engine C API (server/qe_capi.h, TIER 0, plus TIER 1 unless -DMOCK_TIER0) for the
 // server's end-to-end HTTP test (tests/test_server_mock.py). No GPU. Replies are scripted:
 //   QE_MOCK_SCRIPT  file, one reply per line as comma-separated token ids (used in turn, cyclic)
-//   QE_MOCK_LOG     file: every start appends "P <n> <reused> <ids...>", every set_sampling "S t p k"
+//   QE_MOCK_LOG     file: every start appends "P <n> <reused> <ids...>", every set_sampling "S t p k",
+//                   every qe_set_loop "T <passes> <omega> <thinking>" (loop tier below)
+// Loop tier (tests/test_server_mock.py check_loop): QE_MOCK_LOOP_PASSES = the configured T (0 / unset: no adapter),
+// QE_MOCK_LOOP_BYPASS=1: the file's bypass_effort_off (a thinking-off request auto-bypasses to passes 1).
 // Prefix reuse is modelled like the engine's live sequence: reused = common prefix with the
 // previous prompt + its generated tokens (at most n - 1).
 //   gcc -O2 -shared -fPIC -o mock.so tests/mock_engine.c [-DMOCK_TIER0] [-DMOCK_GRAMMAR]
@@ -229,6 +232,24 @@ int qe_can_admit(void* e, int n) { return n <= ((Mock*)e)->max_t && !getenv("QE_
 void qe_set_limit(void* e, int slot, int tokens) { (void)slot; ((Mock*)e)->limit = tokens; }
 double qe_warmup(void* e, int modes) { (void)e, (void)modes; return 0.0; }
 void qe_reset(void* e) { ((Mock*)e)->nseq = 0; }
+// looped adapter tier (server/qe_capi.h TIER "loop"): the config a real engine reports through qe_loop_info, and the
+// qe_set_loop calls logged for the server's per-request control test (check_loop)
+int qe_loop_passes(void* e) { (void)e; const char* v = getenv("QE_MOCK_LOOP_PASSES"); return v ? atoi(v) : 0; }
+const char* qe_loop_info(void* e) {
+    (void)e;
+    static char buf[600];
+    const char* v = getenv("QE_MOCK_LOOP_PASSES");
+    const char* b = getenv("QE_MOCK_LOOP_BYPASS");
+    snprintf(buf, sizeof buf,  // (the real engine's half-open core range is a JSON string: [12, 28) is not JSON)
+             "{\"passes\": %d, \"core\": \"[12, 28)\", \"coda\": \"universal\", \"cd_omega\": \"file\", \"cd_thinking\": 1, "
+             "\"think_ids\": [248069], \"max_rows\": 2048, \"bypass_effort_off\": %s, \"file\": \"/mock/loop.safetensors\"}",
+             v ? atoi(v) : 0, b && *b == '1' ? "true" : "false");
+    return buf;
+}
+void qe_set_loop(void* e, int passes, float omega, int thinking) {
+    Mock* m = e;
+    if (m->log) fprintf(m->log, "T %d %.3f %d\n", passes, omega, thinking), fflush(m->log);
+}
 #endif
 
 #ifdef MOCK_GRAMMAR

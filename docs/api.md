@@ -6,7 +6,7 @@ Back to the [README](../README.md). What each model supports: [Feature matrix](.
 
 - **OpenAI**: `POST /v1/chat/completions` (streaming or not), `GET /v1/models`.
 - **Anthropic**: `POST /v1/messages`, `POST /v1/messages/count_tokens`.
-- `GET /health`, `GET /props` (llama.cpp style), `GET /v1/steering`.
+- `GET /health`, `GET /props` (llama.cpp style), `GET /v1/steering`, `GET /v1/loop` (looped adapter's config).
 
 `/v1/models` and `/props` report what a client needs to size its requests: `max_model_len` (prompt + reply tokens of
 one conversation), `max_num_seqs` (conversations served at once), `max_prompt_tokens`, `max_output_tokens` (`null`:
@@ -172,6 +172,19 @@ the model declines far fewer requests. Removing refusals removes a safety behavi
 for what it outputs. Turn it on in Docker with `-e QE_STEERING=1`, from source with
 `QE_STEER=vectors/refusal_projection.gguf QE_STEER_DEFAULT=refusal_projection`. Vector format, loading your own
 vectors, per-request selection and credits: [docs/advanced.md](advanced.md#activation-steering).
+
+### Looped adapter
+
+Qwen4-35B-A3B can run with Strata's Apache-2.0 loop add-on (`--loop-adapter`): besides the stock forward it runs
+T−1 recurrent refinement passes over the model's core layers (T = 2 or 3, `--loop-passes`), then a coda once.
+`GET /v1/loop` reports the loaded config. Per request, `loop_passes` picks the depth: `1` bypasses the loop
+(bit-identical stock output), `2`..T adds passes; anything else is HTTP 400, and so is `loop_passes` on a server
+without the adapter. A request that sends no `loop_passes` runs the server default. When the adapter's
+`bypass_effort_off` metadata is set (Strata's add-on ships it), a thinking-off request (`enable_thinking: false`,
+`reasoning_effort: "none"`) auto-bypasses the loop. Looped prompts prefill as single sequences and a looped slot
+steps alone, so a looped reply is slower than a stock one (~1.4× the decode compute at T=2). The launch script
+for the looped build is `launch_qwen4-35b-loop.sh` in the serving repo; the adapter's source is cited in
+`src/flash/loop_adapter.hpp` and never redistributed.
 
 ## Serving behaviour
 

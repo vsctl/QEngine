@@ -506,6 +506,81 @@ def check_effort_none():
     print("  reasoning_effort none: prompt of enable_thinking=false, no reasoning (chat, stream, messages, default)")
 
 
+def check_loop():
+    """2c-7: per-request loop control. The mock reports a loop config through qe_loop_info (QE_MOCK_LOOP_PASSES: the
+    configured T; QE_MOCK_LOOP_BYPASS=1: the file's bypass_effort_off); every qe_set_loop appends "T <passes> <omega>
+    <thinking>" to the log. A request's loop_passes reaches qe_set_loop before its start; a thinking-off request
+    auto-bypasses (passes 1) when the file's bypass_effort_off is set; invalid values get a 400 and never start."""
+    so = os.path.join(TMP, "mock_loop.so")
+    subprocess.check_call(["gcc", "-O2", "-shared", "-fPIC", "-o", so, os.path.join(HERE, "mock_engine.c")])
+    log, script = os.path.join(TMP, "log_loop.txt"), os.path.join(TMP, "script_loop.txt")
+    os.environ["QE_MOCK_LOOP_PASSES"], os.environ["QE_MOCK_LOOP_BYPASS"] = "2", "1"
+
+    def server(stats):
+        args = app.parse_args(["--model", FLASH, "--engine-lib", so, "--metrics-port", "0",
+                               "--stats-file", os.path.join(TMP, stats)])
+        tok, _, _ = args.profile.tokenizer()
+        with open(script, "w") as f:
+            f.write(",".join(map(str, tok.encode("Hello there.<|im_end|>", add_special_tokens=False).ids)) + "\n")
+        os.environ["QE_MOCK_SCRIPT"], os.environ["QE_MOCK_LOG"] = script, log
+        if os.path.exists(log):
+            os.remove(log)
+        return TestClient(app.build_app(app.Generator(args), args))
+
+    def last_cfg():
+        for ln in reversed(open(log).readlines()):
+            if ln.startswith("T "):
+                return ln.split()
+        return None
+
+    def n_starts():
+        return sum(1 for ln in open(log) if ln.startswith("P "))
+
+    def post(c, **kw):
+        r = c.post("/v1/chat/completions", json=dict({"model": "x",
+                                                      "messages": [{"role": "user", "content": "hi"}],
+                                                      "max_tokens": 50}, **kw))
+        return r.status_code, r.json()
+
+    c = server("stats_loop.json")
+    assert c.get("/v1/loop").json()["passes"] == 2  # (the mock's config answers at /v1/loop)
+    off = {"chat_template_kwargs": {"enable_thinking": False}}
+    # no loop_passes: the engine default (0: its own --loop-passes value), thinking on
+    assert post(c)[0] == 200 and last_cfg() == ["T", "0", "-1.000", "-1"], last_cfg()
+    # an explicit override goes through to qe_set_loop
+    assert post(c, loop_passes=2)[0] == 200 and last_cfg() == ["T", "2", "-1.000", "-1"], last_cfg()
+    # thinking off + the file's bypass_effort_off: auto-bypass (passes 1), as Strata's host maps a direct request
+    assert post(c, **off)[0] == 200 and last_cfg() == ["T", "1", "-1.000", "-1"], last_cfg()
+    # an explicit loop_passes wins over the auto-bypass
+    assert post(c, loop_passes=2, **off)[0] == 200 and last_cfg() == ["T", "2", "-1.000", "-1"], last_cfg()
+    # invalid values: 400 (param loop_passes), and the request never reaches the engine (no start, no set_loop)
+    n0 = n_starts()
+    for bad in (0, 3, -1, "2", 2.5, True):
+        code, body = post(c, loop_passes=bad)
+        assert code == 400 and body["error"]["param"] == "loop_passes", (bad, code, body)
+    assert n_starts() == n0 and last_cfg() == ["T", "2", "-1.000", "-1"], (n_starts(), n0, last_cfg())
+    # the Anthropic path: the same control, its error shape
+    r = c.post("/v1/messages", json={"model": "x", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50,
+                                     "loop_passes": 1})
+    assert r.status_code == 200 and last_cfg() == ["T", "1", "-1.000", "-1"], last_cfg()
+    r = c.post("/v1/messages", json={"model": "x", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50,
+                                     "loop_passes": 9})
+    assert r.status_code == 400 and r.json()["error"]["type"] == "invalid_request_error", r.status_code
+    # no adapter loaded: loop_passes is refused (the engine would ignore it); without it the request is fine
+    os.environ["QE_MOCK_LOOP_PASSES"] = "0"
+    c2 = server("stats_loop2.json")
+    assert c2.get("/v1/loop").json()["passes"] == 0
+    code, body = post(c2, loop_passes=2)
+    assert code == 400 and "looped adapter" in body["error"]["message"], (code, body)
+    assert post(c2)[0] == 200
+    # bypass_effort_off off: a thinking-off request keeps the engine default (no auto-bypass)
+    os.environ["QE_MOCK_LOOP_PASSES"], os.environ["QE_MOCK_LOOP_BYPASS"] = "2", "0"
+    c3 = server("stats_loop3.json")
+    assert post(c3, **off)[0] == 200 and last_cfg() == ["T", "0", "-1.000", "-1"], last_cfg()
+    os.environ.pop("QE_MOCK_LOOP_PASSES"), os.environ.pop("QE_MOCK_LOOP_BYPASS")
+    print("  loop control: request loop_passes -> qe_set_loop, thinking-off auto-bypass, 400s (chat + messages)")
+
+
 def check_logprobs():
     """Issue #10: the fields, the 400s, the numbers (mock logits: raw pattern around the emitted token, log-softmax over the
     whole vocabulary), the streaming shape, reasoning / tool-call / stop tokens, a forced close, requests without the fields."""
@@ -672,6 +747,7 @@ def main():
     check_window_pool()
     check_disk_cache_flag()
     check_effort_none()
+    check_loop()
     check_logprobs()
     for tier0 in (True, False):
         print(f"mock engine {'TIER 0 only' if tier0 else 'TIER 0 + 1'} ({FLASH}):")

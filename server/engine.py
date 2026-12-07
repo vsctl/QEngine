@@ -338,8 +338,10 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
             return {}
         try:
             return json.loads(self.lib.qe_loop_info(self.h).decode() or "{}")
-        except (ValueError, AttributeError, TypeError):
-            return {}
+        except (ValueError, AttributeError, TypeError) as ex:
+            print(f"[api] WARNING: qe_loop_info's JSON did not parse ({ex!r}): the loop config stays unknown "
+                  "(per-request loop_passes will be refused)", flush=True)  # (the 2c-7 test found one: a malformed
+            return {}  # core range once made this answer {} for every start)
 
     def loop_passes(self):
         """The configured loop T (0: no adapter loaded)."""

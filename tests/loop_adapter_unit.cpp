@@ -131,6 +131,11 @@ static Writer make_ok() {
     return w;
 }
 
+static std::vector<std::string> g_tmpfiles;  // namespace scope: destroyed after the atexit handler below runs
+static void rm_tmpfiles() {  // (atexit: the synthetic files never stay in the working dir, failure or not)
+    for (const std::string& p : g_tmpfiles) ::remove(p.c_str());
+}
+
 static std::string tmpfile(const char* tag) {
     std::string path = std::string("qe_loop_") + tag + "_XXXXXX";
     std::vector<char> buf(path.begin(), path.end());
@@ -138,6 +143,7 @@ static std::string tmpfile(const char* tag) {
     int fd = mkstemp(buf.data());
     if (fd < 0) { perror("mkstemp"); exit(2); }
     ::close(fd);
+    g_tmpfiles.push_back(std::string(buf.data()));
     return std::string(buf.data());
 }
 
@@ -146,6 +152,7 @@ static bool parse_ok(const std::string& path, int passes, LoopAdapterFile& out, 
 }
 
 int main() {
+    std::atexit(rm_tmpfiles);
     // ---- bf16 -> fp32 (bit shift; exact values only)
     {
         uint16_t src[] = {0x3F80, 0xC000, 0x0000, 0x4000};  // bf16 of 1.0, -2.0, 0, 2.0
