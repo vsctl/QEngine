@@ -97,9 +97,17 @@ RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/dsv4data \
 
 # ---------------------------------------------------------------- runtime
 # base = CUDA runtime (libcudart) only; libcuda comes from the host driver (nvidia-container-toolkit)
-FROM nvidia/cuda:${CUDA_VERSION}-base-${UBUNTU} AS runtime
+# ----------------------------------------------------------------------------- sysdeps
+# Every OS-level dependency (apt, the python venv, pip packages, libcublas) lives in this stage,
+# which copies NOTHING from `build`. A src/engine edit recompiles `build` and changes the runtime
+# stage's library COPYs, but never invalidates these layers — they stay cached, so a rebuild needs
+# no network. libcublas used to be gated on `if [ -f build_dsv4/... ]` (build output); that coupled
+# the system dep to the engine compile and is why a src edit re-ran apt. It is now gated on a
+# caller-declared build-arg (WITH_CUBLAS, default 1) instead.
+FROM nvidia/cuda:${CUDA_VERSION}-base-${UBUNTU} AS sysdeps
 ARG VISION=1
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
+ARG WITH_CUBLAS=1
 RUN --mount=type=cache,target=/var/cache/apt/archives,id=qengine-apt \
     --mount=type=cache,target=/var/lib/apt/lists,id=qengine-apt-lists \
     apt-get update || echo "[warn] apt-get update failed (offline?); using cached lists" >&2; \
@@ -118,6 +126,23 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=qengine-pip \
       env -u PIP_NO_CACHE_DIR pip install --index-url "$TORCH_INDEX" $(grep -E '^torch==' /tmp/requirements.txt | sed 's/ *#.*//') \
       && env -u PIP_NO_CACHE_DIR pip install $(grep -E '^(pillow|safetensors)==' /tmp/requirements.txt | sed 's/ *#.*//'); \
     fi
+# libcublas: the DSV4 / gpt-oss / GLM / Inkling engines link cuBLAS / cuBLASLt, which the base image
+# lacks. Gated on WITH_CUBLAS (caller-declared), NOT on build output — that decoupling is the whole
+# point of this stage. Pass --build-arg WITH_CUBLAS=0 for a build with no cuBLAS-linked engines.
+RUN --mount=type=cache,target=/var/cache/apt/archives,id=qengine-apt \
+    --mount=type=cache,target=/var/lib/apt/lists,id=qengine-apt-lists \
+    if [ "$WITH_CUBLAS" = "1" ]; then \
+      apt-get update || echo "[warn] apt-get update failed (offline?); using cached lists" >&2; \
+      apt-get install -y --no-install-recommends \
+        "libcublas-$(echo "$CUDA_VERSION" | cut -d. -f1-2 | tr . -)"; \
+    fi
+
+# ----------------------------------------------------------------------------- runtime
+# FROM sysdeps: all system deps are already installed and cached. This stage only adds the compiled
+# engine libraries, the server code and the entrypoint. A src/engine edit recompiles `build` and
+# changes the COPY --from=build layers below, but sysdeps (apt/pip/libcublas) is untouched → cached →
+# offline rebuild. `COPY server` is last: a server-only edit invalidates just that one layer.
+FROM sysdeps AS runtime
 
 WORKDIR /app
 # NOTE: `COPY server` is deliberately NOT here. server/ is the volatile layer (edited far more often than the
@@ -136,8 +161,8 @@ COPY LICENSE ./
 # the release version and the engine's build hash, shown in /api/stats (qetop, web dashboard) and the start-up log
 COPY VERSION ./
 COPY --from=build /src/build/qe_build.txt ./build/qe_build.txt
-# DeepSeek-V4.1-Flash engine (server default path build_dsv4/libqdsv4.so); it links cuBLAS / cuBLASLt, which the
-# base image lacks: the matching libcublas package is installed only when one of the libraries below was built
+# DeepSeek-V4.1-Flash engine (server default path build_dsv4/libqdsv4.so); it links cuBLAS / cuBLASLt
+# (libcublas itself is installed in the sysdeps stage above — decoupled from this layer)
 COPY --from=build /src/dsv4out/ ./build_dsv4/
 COPY --from=build /src/dsv4data/ ./data/
 # gpt-oss-120B engine (server default path build_gptoss/libqgptoss.so); it links cuBLAS too
@@ -149,17 +174,6 @@ COPY --from=build /src/inklingout/ ./build_srv/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
 # the DSV4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
 RUN for d in build_dsv4 build_gptoss build_srv; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
-# libcublas install. `COPY server` now comes AFTER this RUN (below the entrypoint), so a server/ edit does not
-# re-run it; the cache mounts (shared id=qengine-apt with the other apt RUNs) let a src/engine edit install it
-# from the cache, offline, instead of re-downloading.
-RUN --mount=type=cache,target=/var/cache/apt/archives,id=qengine-apt \
-    --mount=type=cache,target=/var/lib/apt/lists,id=qengine-apt-lists \
-    if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
-       || [ -f build_srv/libqinkling.so ]; then \
-      apt-get update || echo "[warn] apt-get update failed (offline?); using cached lists" >&2; \
-      apt-get install -y --no-install-recommends \
-        "libcublas-$(echo "$CUDA_VERSION" | cut -d. -f1-2 | tr . -)"; \
-    fi
 # included activation-steering vectors (refusal_projection, Flash-Next only); loaded only with QE_STEERING != 0 (vectors/README.md)
 COPY vectors ./vectors
 
