@@ -1,0 +1,62 @@
+#pragma once
+// Looped Qwen4-35B-A3B adapter — device side. See loop_adapter.hpp for the provenance of the port
+// (Strata engine/src/q4lite/q4_loop.{cu,hpp} @ origin/main 209be8e61) and of the weights
+// (Apache-2.0 add-on, cited there; not redistributed). The device math is a faithful port so
+// outputs stay comparable with Strata's q4lite engine; the host-side parse moved to
+// loop_adapter.cpp (pure C++, unit-tested).
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "loop_adapter.hpp"
+
+namespace flash {
+
+class LoopAdapter {
+public:
+    ~LoopAdapter() { destroy(); }
+    // Upload one parsed file: the fp32 device copies (~294 MiB for T = 2) + the scratch buffers
+    // (d_ns_, d_tmp_, d_flag_, max_tokens rows each). The caller can drop the LoopAdapterFile after.
+    bool load(const LoopAdapterFile& f, int max_tokens, int device, std::string& err);
+    void destroy();
+
+    int passes() const { return passes_; }
+    int core_start() const { return core_start_; }
+    int core_end() const { return core_end_; }
+    bool is_core(int il) const { return il >= core_start_ && il < core_end_; }
+    const std::string& summary() const { return summary_; }
+
+    // The after-</think> flags of the N tokens at positions pos0 ..: call once per forward()
+    // (before the layers). Faithful to Strata, including the host sync — TODO(phase 2, graphs):
+    // that sync is the one CUDA-graph capture blocker; stage the flags from pinned memory before
+    // the launch instead (Strata's Flash-Next per-token omega pattern).
+    void set_flags(const int* ids, int N, int pos0, cudaStream_t s);
+    // h [N, hd] += sigmoid(gate) * up(silu(down(rms(m_prev - h) * (1 + norm)))) of core layer il
+    // (norm/gate arrive pre-folded: norm1 = norm + 1, gate = sigmoid(gate_raw))
+    void mixer(int il, float* h, const float* mprev, int N, cudaStream_t s);
+    // y [N, D] += B(A x) of the (pass, il, kind) LoRA when there is one (B arrives pre-scaled by
+    // 0.25); kind 0 = attn (token mixer), 1 = mlp (MoE block). The coda's delta carries
+    // cd_omega[il - core_end] on the tokens from the first </think> on.
+    void lora_add(int kind, int pass, int il, const float* x, float* y, int N, cudaStream_t s);
+
+private:
+    struct Mix { float *norm1 = nullptr, *a = nullptr, *b = nullptr, *gate = nullptr; };
+    struct Lora { float *a = nullptr, *b = nullptr; int in = 0, out = 0, rank = 0; };
+
+    std::vector<void*> allocs_;
+    std::vector<Mix> mix_;    // [core layer]
+    std::vector<Lora> core_;  // [(pass-1) * core_len + il] * 2 + kind
+    std::vector<Lora> coda_;  // [coda layer] * 2 + kind
+    std::vector<float> cd_;   // per coda layer (clamped at parse)
+    float *d_ns_ = nullptr, *d_tmp_ = nullptr, *d_flag_ = nullptr;
+    std::vector<float> h_flag_;
+    int passes_ = 0, D_ = 0, hc_ = 0, n_layers_ = 0, max_tokens_ = 0, device_ = 0, rank_mix_ = 0;
+    int core_start_ = 12, core_end_ = 28, coda_n_ = 12;
+    int64_t close_pos_ = INT64_MAX;  // position of the first </think> token of the sequence (none yet)
+    std::string summary_;
+    float* up(const std::vector<float>& v, std::string& err);
+};
+
+}  // namespace flash
