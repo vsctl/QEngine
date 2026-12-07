@@ -18,20 +18,33 @@ FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS build
 # 86 = RTX 3000 series (tuned on the 3090), 89 = RTX 4000 series (not tested by us, not tuned), 120 = RTX 5000 series
 # (community-tested, not tuned). A source build without -DCMAKE_CUDA_ARCHITECTURES builds for the GPUs of its machine, plus sm_86.
 ARG CUDA_ARCHS="86;89;120"
-# the build's git hash for the start-up log (the build context has no .git): --build-arg REVISION=$(git rev-parse HEAD)
-ARG REVISION=unknown
-RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ \
+# Toolchain + ccache (used by the cmake build through the CMAKE_*_COMPILER_LAUNCHER options
+# below; the engine build.sh scripts are NOT routed through ccache — see their RUNs). The build id
+# (git hash) is stamped in a later step — see the QE_GIT_HASH RUN — so it no longer appears in any
+# expensive command and cannot invalidate these layers.
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ ccache \
     && rm -rf /var/lib/apt/lists/*
+ENV CCACHE_DIR=/root/.ccache CCACHE_MAXSIZE=12G CCACHE_BASEDIR=/src CCACHE_NOHASHDIR=1
 WORKDIR /src
 COPY CMakeLists.txt ./
 COPY src ./src
 # same flags as CMakeLists (Release) plus the GPU list above; g++-15 is not in Ubuntu 24.04, so the distro
-# GCC 13 (supported by nvcc 13.1) is used
-RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
-      "-DQE_GIT_HASH=${REVISION}" \
+# GCC 13 (supported by nvcc 13.1) is used. Keyed on the sources and CUDA_ARCHS only: a commit bump alone
+# leaves this layer cached. The ccache mount makes re-edits incremental across builds instead of
+# recompiling every object from scratch.
+RUN --mount=type=cache,target=/root/.ccache,id=qengine-ccache,sharing=locked \
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
     && cmake --build build
 # DeepSeek-V4.1-Flash engine (libqdsv4.so; src/dsv4/build.sh, distro GCC 13, sm_86 code): built when the source tree
 # has it; the library lands in /src/dsv4out (empty otherwise) so the runtime stage can copy the directory either way
+# Not ccache-cached on purpose: these scripts compile the same .cu twice, once without -fPIC and
+# once with -Xcompiler -O3,-fPIC (the PIC server library), and ccache 4.9's nvcc mode does not put
+# -Xcompiler flags in the cache key — verified: the -fPIC compile hits the non-PIC entry and the
+# link fails (dsv4) or would silently ship non-PIC objects (gptoss, inkling). They rebuild from
+# scratch whenever the compile layer above is invalidated.
 RUN mkdir -p /src/dsv4out \
     && if [ -f src/dsv4/build.sh ]; then \
          CXX=g++ OUT=/src/build_dsv4 bash src/dsv4/build.sh \
@@ -51,6 +64,15 @@ RUN mkdir -p /src/inklingout \
          CXX=g++ OUT=/src/build_inkling bash src/inkling/build.sh \
          && cp /src/build_inkling/libqinkling.so /src/inklingout/; \
        fi
+# Stamp the build id after compiling: the build context has no .git, so CMakeLists' git fallback
+# cannot run here; reconfigure with QE_GIT_HASH (--build-arg REVISION=$(git rev-parse HEAD)) and
+# rebuild — only the id translation unit changes and the libraries relink, so this step takes
+# seconds and leaves the compile layer above cached across commits. It sits after the three engine
+# RUNs so a commit bump re-runs only this step plus the two cheap copy RUNs below, and before the
+# GLM copy so libqglm.so is stamped before it is copied out.
+ARG REVISION=unknown
+RUN cmake -S . -B build "-DQE_GIT_HASH=${REVISION}" \
+    && cmake --build build
 # GLM-5.3-Flash engine (libqglm.so): the CMake build above makes it when the source tree has src/glm (portable CPU
 # lane, no -march: AVX-512 and AVX2 kernels picked at start); the library lands in /src/glmout (empty otherwise), with
 # the two data files it reads from <lib root>/tools/glm (/app/build/libqglm.so -> /app/tools/glm) next to it
