@@ -103,7 +103,7 @@ void LoopAdapter::destroy() {
     coda_.clear();
     cd_.clear();
     cd_file_.clear();
-    d_ns_ = d_tmp_ = d_flag_ = nullptr;
+    d_ns_ = d_tmp_ = d_flag_ = d_xf_ = nullptr;
     passes_ = 0;
 }
 
@@ -159,6 +159,8 @@ bool LoopAdapter::load(const LoopAdapterFile& f, int max_tokens, int device, std
     LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_flag_), static_cast<size_t>(max_tokens) * sizeof(float)), err);
     allocs_.push_back(d_flag_);
     LP_CK(cudaMemset(d_flag_, 0, static_cast<size_t>(max_tokens) * sizeof(float)), err);
+    LP_CK(cudaMalloc(reinterpret_cast<void**>(&d_xf_), static_cast<size_t>(max_tokens) * hd * sizeof(float)), err);
+    allocs_.push_back(d_xf_);
     return true;
 }
 
@@ -207,6 +209,17 @@ void LoopAdapter::lora_add(int kind, int pass, int il, const float* x, float* y,
     k_proj_a<<<dim3(l->rank, N), kTG, 0, s>>>(x, l->a, d_tmp_, l->in, l->rank);
     if (coda && cd != 1.0f) k_scale_flag<<<(N * l->rank + 255) / 256, 256, 0, s>>>(d_tmp_, l->rank, N, d_flag_, cd);
     k_proj_b_add<<<dim3((l->out + 255) / 256, N), 256, 0, s>>>(d_tmp_, l->b, y, l->out, l->rank);
+}
+
+// [loop 2c] bf16 -> fp32, exact (the engine's activations are bf16; the ported k_proj_a reads fp32)
+__global__ void k_bf2f(const __nv_bfloat16* __restrict__ x, float* __restrict__ y, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __bfloat162float(x[i]);
+}
+void LoopAdapter::lora_add_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s) {
+    const size_t n = static_cast<size_t>(N) * D_;  // (the LoRA's in dim is validated against D at parse)
+    k_bf2f<<<static_cast<int>((n + 255) / 256), 256, 0, s>>>(x, d_xf_, n);
+    lora_add(kind, pass, il, d_xf_, y, N, s);
 }
 
 }  // namespace flash

@@ -3009,7 +3009,7 @@ void Worker::alloc_state() {
             }
         fprintf(stderr, "[flash] GPU%d loop QSA: %zu row set(s) (%d extra pass(es) x %d core QSA layers), %.2f GB host "
                 "(%d rows) + %.0f MB device indexer / page tables\n", dev_, loop_qsa_.size(), loop_ws_passes_,
-                (int)(loop_qsa_.size() / loop_ws_passes_), rows_, (double)host_b / 1e9, (double)dev_b / 1048576.0);
+                (int)(loop_qsa_.size() / loop_ws_passes_), (double)host_b / 1e9, rows_, (double)dev_b / 1048576.0);
     }
     // [loop 2c] the looped trunk's workspace buffers: the anchor / m_prev residual rows of the extra passes
     // ([PFM][RW] — the loop runs a whole prefill chunk at once, per-chunk anchor / m_prev, the plan's buffer-sizing
@@ -7521,7 +7521,13 @@ void Worker::trunk(int m, const int* toks) {
         KCHK("k_embed");
         nfs_li_ = LAYERS + 1; nfs(R_, (size_t)m * RW, 0, 40);  // [i73-sm120]
     }
-    for (int li = p_.l0; li < p_.l1; li++) {
+    // [loop 2c] one layer's body, callable for any pass. pass 0 = the stock computation (the coda layers add their
+    // cd_omega-gated LoRA when the loop runs); pass >= 1 rebinds the core layer's state to the extra pass's isolated
+    // workspace (GDN recurrence buffers, or the QSA host rows + page-table override) and adds core_lora.pass_p on both
+    // sub-layer outputs. The residual moves through injection only (hc_write -> the next hc_read / flush_y), so R_ holds
+    // a layer's complete output residual once it is flushed — the anchor / m_prev snapshots and the mixer read it there.
+    const bool loop_run = looped();  // [loop 2c] the extra recurrent passes (1 = bypass)
+    auto run_layer = [&](int li, int pass) {
         Layer& L = L_[li];
         nfs_li_ = li;  // [i73-sm120] FLASH_NF_SITES
         if (li == PLE_LAYER) { ple(L, 0, m, nullptr); if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 3); } }
@@ -7531,9 +7537,71 @@ void Worker::trunk(int m, const int* toks) {
         nfs(x_, (size_t)m * H, 1, 4);
         if (dfl_) dfl_tap(li, m, 0, m);  // [q35-dflash-build] the block input of a tap layer
         fz_mod_ = true;  // [q35-fzar] next read: L.hcm (a trunk read)
+        // [loop 2c] the extra pass's isolated state. GDN: the recurrence buffers loop_ws_*_[pass-1][li]. QSA (the core's
+        // li % 4 == 3): the host rows + the page-table override (all -1: kv_rowp / k_qsa_prep read and write the host
+        // rows directly, no VRAM block cache). Restored after the sub-layer.
+        float* sv_S = nullptr;
+        float* sv_ch = nullptr;
+        float* sv_cp = nullptr;
+        float* sv_rp = nullptr;
+        uint8_t* sv_kc = nullptr;
+        uint8_t* sv_vc = nullptr;
+        float* sv_ks = nullptr;
+        float* sv_vs = nullptr;
+        bf16* sv_ikb = nullptr;
+        float* sv_ikt = nullptr;
+        const KvMap* sv_ovr = kv_ovr_;
+        bool rebind = pass >= 1 && loop_.is_core(li);
+        LoopQsa* lq = nullptr;
+        if (rebind) {
+            if (L.full) {
+                for (auto& q : loop_qsa_)
+                    if (q.pass == pass && q.il == li) lq = &q;
+                CHECK(lq, "flash: the loop's QSA rows are missing for pass %d layer %d", pass, li);
+                sv_kc = L.kc;
+                sv_vc = L.vc;
+                sv_ks = L.ks;
+                sv_vs = L.vs;
+                sv_ikb = L.ikb;
+                sv_ikt = L.ik_tail;
+                L.kc = lq->hk;
+                L.vc = lq->hv;
+                L.ks = lq->hks;
+                L.vs = lq->hvs;
+                L.ikb = lq->ikb;
+                L.ik_tail = lq->ik_tail;
+                kv_ovr_ = &lq->km;
+            } else {
+                sv_S = L.S;
+                sv_ch = L.conv_hist;
+                sv_cp = L.conv_pend;
+                sv_rp = L.rec_pend;
+                L.S = loop_ws_S_[pass - 1][li];
+                L.conv_hist = loop_ws_conv_[pass - 1][li];
+                L.conv_pend = loop_ws_pend_[pass - 1][li];
+                L.rec_pend = loop_ws_rec_[pass - 1][li];
+            }
+        }
         if (L.full) qsa(L, li, 0, m);
         else gdn(L, li, 0, m);
+        if (rebind) {
+            if (L.full) {
+                L.kc = sv_kc;
+                L.vc = sv_vc;
+                L.ks = sv_ks;
+                L.vs = sv_vs;
+                L.ikb = sv_ikb;
+                L.ik_tail = sv_ikt;
+                kv_ovr_ = sv_ovr;
+            } else {
+                L.S = sv_S;
+                L.conv_hist = sv_ch;
+                L.conv_pend = sv_cp;
+                L.rec_pend = sv_rp;
+            }
+        }
         nfs(part_, (size_t)m * H, 0, 5);
+        if (loop_run) loop_.lora_add_bf(0, pass, li, x_, part_, m, st_);  // [loop 2c] attn LoRA on the token mixer's output (x_ is bf16: upcast, exact)
         next_hc_ = &L.hcm;
         hc_write(m);
         if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 6); }
@@ -7546,6 +7614,7 @@ void Worker::trunk(int m, const int* toks) {
         fz_mod_ = li + 1 < p_.l1 && li + 1 != PLE_LAYER;
         moe(L, m);
         nfs(part_, (size_t)m * H, 0, 9);
+        if (loop_run) loop_.lora_add_bf(1, pass, li, x_, part_, m, st_);  // [loop 2c] mlp LoRA on the MoE block's output (x_ is bf16: upcast, exact)
         next_hc_ = li + 1 < p_.l1 ? &L_[li + 1].hca : p_.last() ? &mixer_ : nullptr;
         hc_write(m);
         if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 10); }
@@ -7562,6 +7631,36 @@ void Worker::trunk(int m, const int* toks) {
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaMemcpy(dump_ + (size_t)li * m * RW, R_, (size_t)m * RW * 4, cudaMemcpyDeviceToHost));
         }
+    };
+    if (loop_run) {  // [loop 2c] the looped trunk: pass 0 stock, T-1 extra core passes from the anchor, the coda once
+        const int cs = loop_.core_start(), ce = loop_.core_end();
+        // cs > l0: the anchor is taken between layers (after cs - 1), so the core cannot start at this worker's first layer
+        CHECK(cs > p_.l0 && ce <= p_.l1, "flash: the loop's core [%d, %d) is outside this worker's layers [%d, %d) — the loop needs the core on one rank, after its first layer (TP split unsupported in v1)",
+              cs, ce, p_.l0, p_.l1);
+        const size_t hb = (size_t)m * RW * 4;
+        loop_.flags(toks, posd_, loop_close_cur_, loop_think_d_, loop_think_n_, m, st_);  // the after-</think> flags
+        for (int li = p_.l0; li < ce; li++) {  // pass 0: the prelude + the core, stock
+            run_layer(li, 0);
+            if (li == cs - 1) {
+                flush_y(m);  // R_ holds the residual entering the core (the anchor)
+                CUDA_CHECK(cudaMemcpyAsync(loop_anchor_, R_, hb, cudaMemcpyDeviceToDevice, st_));
+            }
+        }
+        flush_y(m);
+        CUDA_CHECK(cudaMemcpyAsync(loop_mprev_, R_, hb, cudaMemcpyDeviceToDevice, st_));  // m_prev: the residual after the core
+        for (int p = 1; p < loop_pass_; p++) {  // the extra passes: h = anchor, the core layers with mixer + LoRA
+            CUDA_CHECK(cudaMemcpyAsync(R_, loop_anchor_, hb, cudaMemcpyDeviceToDevice, st_));
+            for (int li = cs; li < ce; li++) {
+                flush_y(m);  // the previous core layer's injection lands: R_ is the complete residual the mixer reads
+                loop_.mixer(li, R_, loop_mprev_, m, st_);
+                run_layer(li, p);
+            }
+            flush_y(m);
+            CUDA_CHECK(cudaMemcpyAsync(loop_mprev_, R_, hb, cudaMemcpyDeviceToDevice, st_));  // m_prev = h after the pass
+        }
+        for (int li = ce; li < p_.l1; li++) run_layer(li, 0);  // the coda, once (cd_omega-gated LoRA, pass 0)
+    } else {
+        for (int li = p_.l0; li < p_.l1; li++) run_layer(li, 0);
     }
     flush_y(m);
     if (!p_.last()) {  // pipeline stage before the last: the rows go to the next stage (prefill: from the batch R)

@@ -4,6 +4,7 @@
 // (Apache-2.0 add-on, cited there; not redistributed). The device math is a faithful port so
 // outputs stay comparable with Strata's q4lite engine; the host-side parse moved to
 // loop_adapter.cpp (pure C++, unit-tested).
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -43,6 +44,10 @@ public:
     // 0.25); kind 0 = attn (token mixer), 1 = mlp (MoE block). The coda's delta carries
     // cd_omega[il - core_end] on the tokens from the first </think> on.
     void lora_add(int kind, int pass, int il, const float* x, float* y, int N, cudaStream_t s);
+    // lora_add with the engine's bf16 activation as x (the trunk's x_ is bf16; the ported k_proj_a reads
+    // fp32): the upcast to the d_xf_ scratch is exact — bf16 is a lossless subset of fp32 — so the math is
+    // the ported one. x is [N, D]; the LoRA's in dim is validated against D at parse.
+    void lora_add_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s);
     // The coda LoRA strength of every layer: -1 restores the file's per-layer meta.cd_omega, a value
     // replaces all of them (the request's loop_cd_omega). Host-side; the graphs key on it (the value
     // reaches k_scale_flag as a kernel argument).
@@ -58,7 +63,7 @@ private:
     std::vector<Lora> coda_;  // [coda layer] * 2 + kind
     std::vector<float> cd_;     // per coda layer (clamped at parse; the live values, set_omega may replace them)
     std::vector<float> cd_file_;  // the file's meta.cd_omega (set_omega(-1) restores these)
-    float *d_ns_ = nullptr, *d_tmp_ = nullptr, *d_flag_ = nullptr;
+    float *d_ns_ = nullptr, *d_tmp_ = nullptr, *d_flag_ = nullptr, *d_xf_ = nullptr;
     int passes_ = 0, D_ = 0, hc_ = 0, n_layers_ = 0, max_tokens_ = 0, device_ = 0, rank_mix_ = 0;
     int core_start_ = 12, core_end_ = 28, coda_n_ = 12;
     std::string summary_;

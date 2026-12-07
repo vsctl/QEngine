@@ -620,6 +620,11 @@ public:
     // -1: a thinking-off request); the device tracks it from there (k_loop_flags), the swap rides use_slot.
     void set_loop_cfg(int passes, float omega, const std::vector<int>& think);
     void set_loop_close(int slot, long long close);
+    // [loop 2c] whether the bound slot's next forward runs the looped trunk (the adapter is loaded and the effective
+    // passes >= 2). The graph keys do not carry the loop config until 2c-4, so these forwards run eagerly: a looped
+    // capture is never replayed for a bypass request and a stock capture never replays looped (the batched trunks
+    // carry no loop branch: looped slots step alone and prefill in single chunks, the FE's refusal).
+    bool looped() const { return loop_.passes() >= 2 && loop_pass_ >= 2; }
     // pipeline stages (Plan::pp): where the next call (forward / prefill / prefill_batch / batch_launch) takes the residual
     // rows [m][RW] from (in, ignored on the first stage) and puts its own (out, ignored on the last stage). Each is pinned
     // host memory (host staging: D2H + H2D) or the consumer stage's receive buffer on its card (P2P, pp_rx: one copy); in

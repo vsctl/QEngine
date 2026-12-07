@@ -4315,7 +4315,9 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         }
         const char* lc = env_str("QE_LOOP_CODA");
         std::string err;
-        e->loop_rows = std::max(MAXP, env_int("QE_LOOP_MAX_ROWS", 1024));
+        // [loop 2c] at least PFM: a looped prefill runs a whole chunk at once (the trunk's anchor / m_prev buffers are
+        // [PFM][RW]), and the adapter's scratch (flags, mixer / LoRA / bf16 upcast rows) is sized from this
+        e->loop_rows = std::max(PFM, std::max(MAXP, env_int("QE_LOOP_MAX_ROWS", 1024)));
         const int lp = env_int("QE_LOOP_PASSES", 2);
         if (!flash::parse_loop_adapter(lf, lc && *lc ? lc : "universal", lp, H, HC, LAYERS, e->loop_file, err)) {
             fprintf(stderr, "qflash: %s\n", err.c_str());
