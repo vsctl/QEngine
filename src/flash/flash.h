@@ -1211,6 +1211,19 @@ private:
         std::map<long long, cudaGraphExec_t> pg, pbg;
     };
     struct KvBase { uint8_t *kc, *vc; float *ks, *vs; bf16* ikb; const KvMap* hm; };  // hm: streamed rows (host)
+    // [loop] one extra pass's rows of one core QSA layer (li % 4 == 3 within the core): the K / V rows in pinned
+    // host RAM (UVA; the whole pool, indexed by absolute row like the main arrays), a page table kept at -1 (no
+    // VRAM block cache: kv_rowp reads the host rows directly) and the device-side indexer keys / tail. Its kvb_
+    // entry {null, null, null, null, ikb, &km} makes the archive pieces and the region moves carry it.
+    struct LoopQsa {
+        uint8_t *hk = nullptr, *hv = nullptr;  // [rows_][NKV * kv_hb] host (the device address is the host's)
+        float *hks = nullptr, *hvs = nullptr;  // [rows_][NKV * 4 * kv_sf]
+        int* pt = nullptr;                     // [rows_ / IDX_R] device, all -1
+        bf16* ikb = nullptr;                   // [rows_ / IDX_R][IDX_HD] device
+        float* ik_tail = nullptr;              // [IDX_TAIL][IDX_HD] device
+        KvMap km;                             // {pt, hk, hv, hks, hvs}: the streamed-rows map of kv_rowp / the kernels
+        int il = -1, pass = 0, kb = -1;        // the core QSA layer, the extra pass (1..T-1), its kvb_ index
+    };
     std::vector<SlotState> slots_;
     std::vector<GraphSet> gstash_;
     std::vector<int> gbase_, sprev_;
@@ -1696,6 +1709,8 @@ private:
     // per-slot storage inside the slot's ss block): [pass-1][layer], core GDN layers only. loop_ws_passes_ = T - 1
     std::vector<std::vector<float*>> loop_ws_S_, loop_ws_conv_, loop_ws_pend_, loop_ws_rec_;
     int loop_ws_passes_ = 0;
+    // [loop] the extra passes' QSA rows (alloc_state; their kvb_ entries + kb indices are set in alloc_slots)
+    std::vector<LoopQsa> loop_qsa_;
     std::atomic<unsigned long long> ss_want_{0};  // (set by the driver thread: ss_release)
     unsigned long long ss_taken_ = 0;
     bool ss_on_ = false;

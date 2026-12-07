@@ -2966,6 +2966,51 @@ void Worker::alloc_state() {
         fprintf(stderr, "[flash] GPU%d loop state: %d extra pass(es) x core GDN layers, %.1f MB workspace "
                 "(+ the same per sequence slot; alloc_slots)\n", dev_, loop_ws_passes_, (double)ws_b / 1048576.0);
     }
+    // [loop] the extra passes' QSA rows (host RAM): each extra pass's K / V rows of each core QSA layer
+    // (li % 4 == 3 within the core, as the trunk counts them) in pinned host arrays indexed by absolute row
+    // (the whole pool, like the main arrays); the page table stays at -1 — no VRAM block cache, so attention
+    // reads the host rows directly (kv_rowp) — and the device holds the indexer keys / tail. alloc_slots gives
+    // them their kvb_ entries, so the archive pieces and the region moves carry them like the main layers.
+    // Registered eagerly (the pool this function sized decides their rows_; the main pool's lazy pinning stays
+    // the main pool's).
+    if (loop_ws_passes_ > 0) {
+        const size_t row = (size_t)NKV * kv_hb(), sf4 = (size_t)NKV * 4 * kv_sf() * 4;
+        const int nblk = rows_ / IDX_R;
+        size_t host_b = 0, dev_b = 0;
+        auto hal = [&](size_t n) -> void* {
+            void* h = nullptr;
+            qe_hostmem::PinCharge charge(n);
+            CUDA_CHECK(cudaHostAlloc(&h, n, cudaHostAllocMapped | cudaHostAllocPortable));
+            memset(h, 0, n);
+            charge.touched(n);
+            void* d = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&d, h, 0));
+            kvs_host_ += n;
+            host_b += n;
+            return d;
+        };
+        for (int lp = 0; lp < loop_ws_passes_; lp++)
+            for (int il = loop_.core_start(); il < loop_.core_end(); il++) {
+                if (il % 4 != 3) continue;  // QSA layer
+                LoopQsa lq;
+                lq.pass = lp + 1;
+                lq.il = il;
+                lq.hk = (uint8_t*)hal((size_t)rows_ * row);
+                lq.hv = (uint8_t*)hal((size_t)rows_ * row);
+                lq.hks = (float*)hal((size_t)rows_ * sf4);
+                lq.hvs = (float*)hal((size_t)rows_ * sf4);
+                lq.pt = (int*)dalloc((size_t)nblk * 4);
+                CUDA_CHECK(cudaMemset(lq.pt, 0xff, (size_t)nblk * 4));  // all -1: the host rows
+                lq.ikb = (bf16*)dalloc((size_t)nblk * IDX_HD * 2);
+                lq.ik_tail = (float*)dalloc((size_t)IDX_TAIL * IDX_HD * 4);
+                lq.km = KvMap{lq.pt, lq.hk, lq.hv, lq.hks, lq.hvs};
+                dev_b += (size_t)nblk * 4 + (size_t)nblk * IDX_HD * 2 + (size_t)IDX_TAIL * IDX_HD * 4;
+                loop_qsa_.push_back(lq);
+            }
+        fprintf(stderr, "[flash] GPU%d loop QSA: %zu row set(s) (%d extra pass(es) x %d core QSA layers), %.2f GB host "
+                "(%d rows) + %.0f MB device indexer / page tables\n", dev_, loop_qsa_.size(), loop_ws_passes_,
+                (int)(loop_qsa_.size() / loop_ws_passes_), rows_, (double)host_b / 1e9, (double)dev_b / 1048576.0);
+    }
     stepc_ = (unsigned*)dalloc(4);
     if (p_.pp()) {  // pipeline stage: the decode rows' hand-off staging (prefill rows go straight into the batch R)
         pp_din_ = (float*)dalloc((size_t)MAXM * RW * 4);   // (batched steps: up to MAXM rows of a sequence group)

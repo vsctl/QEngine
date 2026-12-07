@@ -271,6 +271,12 @@ void Worker::alloc_slots() {
         if (li == LAYERS && !has_mtp_) break;
         if (L.kc) kvb_.push_back({L.kc, L.vc, L.ks, L.vs, L.ikb, kvs_ ? &L.kvp.m : nullptr});
     }
+    // [loop] the extra passes' QSA rows: host-only entries (hm set, the device K / V null) — the archive pieces
+    // and the region moves carry them like the main layers; their page tables stay all -1 (no block cache)
+    for (auto& lq : loop_qsa_) {
+        lq.kb = (int)kvb_.size();
+        kvb_.push_back({nullptr, nullptr, nullptr, nullptr, lq.ikb, &lq.km});
+    }
     moe_dn_1w();
     gstash_.assign(ns, GraphSet{});
     gbase_.assign(ns, 0);
@@ -813,7 +819,7 @@ void Worker::kv_move(int from, int to, int ntok) {
     std::vector<int> starts;
     for (int r = 0; r < nr; r += chunk) starts.push_back(r);
     if (to > from) std::reverse(starts.begin(), starts.end());  // moving up: highest chunk first
-    if (kvs_) CUDA_CHECK(cudaStreamSynchronize(st_));  // host rows written by queued kernels before the host moves them
+    if (kvs_ || !loop_qsa_.empty()) CUDA_CHECK(cudaStreamSynchronize(st_));  // host rows written by queued kernels before the host moves them (the main pool's, or the loop's QSA rows in any mode)
     for (int r : starts) {
         const int n = std::min(chunk, nr - r);
         const int b0 = r / IDX_R, b1 = (r + n + IDX_R - 1) / IDX_R;
