@@ -151,6 +151,10 @@ constexpr int kSlotCutMax = 64;
 // Worker::pf_sp_min; [qfn-boot-det]: 3 cards 64 tokens 36.3 vs 34.7 ms plain, 96 39.8 vs 40.9, 200 56.9 vs 64.3)
 constexpr int kPfSpMin = 80;
 constexpr int MAXP = 17;                // rows of a deferred-commit forward (verify: 1 + drafts); prompts use prefill()                // rows per forward (decode / verify / prefill chunks): 8-token mma tiles x 4
+// [loop 2c] the same invariant the comment above IDX_TAIL states, enforced: the ring must cover the pooling window
+// (the last 4 positions) plus a verify forward's rows, so rejected drafts' writes never clobber a key a pooling
+// step still reads (the per-pass rings ride the same arithmetic, per slot)
+static_assert(IDX_TAIL >= 4 + MAXP, "indexer tail ring: pooling window + verify overshoot");
 constexpr float EPS = 1e-6f;
 constexpr double THETA = 1e7;
 constexpr int EOS = 248044;
@@ -1217,10 +1221,13 @@ public:
 private:
     struct SlotState {
         std::vector<float*> S, conv_hist, conv_pend, rec_pend, ple_hist, ple_pend, ik_tail;  // per layer (+ MTP ik_tail)
-        // [loop] the extra passes' isolated GDN state (alloc_state / alloc_slots): [pass-1][layer], the core GDN
-        // layers only (loop_.is_core(il) && il % 4 != 3; their QSA rows are the KV side, phase 2b-3). Empty: no
-        // adapter loaded. pieces_of / ws_state / reset_slot carry them like the state above.
-        std::vector<std::vector<float*>> lS, lconv_hist, lconv_pend, lrec_pend;
+        // [loop] the extra passes' isolated state (alloc_state / alloc_slots): [pass-1][layer]. lS / lconv_hist /
+        // lconv_pend / lrec_pend: the core GDN layers (loop_.is_core(il) && il % 4 != 3; their QSA rows are the KV
+        // side, phase 2b-3). lik_tail: the core QSA layers' indexer tail rings (il % 4 == 3) — per slot like the
+        // main ik_tail above, because the ring is indexed by position mod IDX_TAIL and interleaved slots would
+        // overwrite the keys a pooling step still reads. Empty: no adapter loaded. pieces_of / ws_state /
+        // reset_slot carry them like the state above.
+        std::vector<std::vector<float*>> lS, lconv_hist, lconv_pend, lrec_pend, lik_tail;
         unsigned* stepc = nullptr;
     };
     struct GraphSet {
@@ -1234,10 +1241,11 @@ private:
     // entry {null, null, null, null, ikb, &km} makes the archive pieces and the region moves carry it.
     struct LoopQsa {
         uint8_t *hk = nullptr, *hv = nullptr;  // [rows_][NKV * kv_hb] host (the device address is the host's)
-        float *hks = nullptr, *hvs = nullptr;  // [rows_][NKV * 4 * kv_sf]
+        float *hks = nullptr, *hvs = nullptr;  // [rows_][NKV * kv_sf] floats (bytes: NKV * 4 * kv_sf per row)
         int* pt = nullptr;                     // [rows_ / IDX_R] device, all -1
         bf16* ikb = nullptr;                   // [rows_ / IDX_R][IDX_HD] device
-        float* ik_tail = nullptr;              // [IDX_TAIL][IDX_HD] device
+        float* ik_tail = nullptr;              // [IDX_TAIL][IDX_HD] device: the workspace ring (loop_ws_ikt_), per
+                                               // slot through ws_state / pieces_of / ws_copy ([loop 2c])
         KvMap km;                             // {pt, hk, hv, hks, hvs}: the streamed-rows map of kv_rowp / the kernels
         int il = -1, pass = 0, kb = -1;        // the core QSA layer, the extra pass (1..T-1), its kvb_ index
     };
@@ -1726,9 +1734,11 @@ private:
     // [qfn-bdec-lend] slot-state blocks (alloc_slots): [address, bytes] per slot; ss_want_: slots whose block the cache
     // may use (no conversation, set by ss_release), ss_taken_: lent now (applied by ec_tick, taken back by ss_claim)
     std::vector<std::pair<char*, size_t>> ss_regs_;
-    // [loop] the extra passes' GDN state workspace (alloc_state: the bound slot's live copy; alloc_slots carves the
-    // per-slot storage inside the slot's ss block): [pass-1][layer], core GDN layers only. loop_ws_passes_ = T - 1
-    std::vector<std::vector<float*>> loop_ws_S_, loop_ws_conv_, loop_ws_pend_, loop_ws_rec_;
+    // [loop] the extra passes' isolated state workspace (alloc_state: the bound slot's live copy; alloc_slots carves the
+    // per-slot storage inside the slot's ss block): [pass-1][layer]. loop_ws_S_ / _conv_ / _pend_ / _rec_: the core
+    // GDN layers; loop_ws_ikt_: the core QSA layers' indexer tail rings ([loop 2c]: per-slot through the same
+    // pieces_of machinery, a shared ring would collide across interleaved slots). loop_ws_passes_ = T - 1
+    std::vector<std::vector<float*>> loop_ws_S_, loop_ws_conv_, loop_ws_pend_, loop_ws_rec_, loop_ws_ikt_;
     int loop_ws_passes_ = 0;
     // [loop] the extra passes' QSA rows (alloc_state; their kvb_ entries + kb indices are set in alloc_slots)
     std::vector<LoopQsa> loop_qsa_;

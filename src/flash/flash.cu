@@ -2943,28 +2943,35 @@ void Worker::alloc_state() {
             L.ple_pend = (float*)dalloc((size_t)MAXP * RW * 4);
         }
     }
-    // [loop] the extra passes' isolated GDN state workspace (the bound slot's live copy; alloc_slots carves the
+    // [loop] the extra passes' isolated state workspace (the bound slot's live copy; alloc_slots carves the
     // per-slot storage from the same templates, and pieces_of / ws_state / reset_slot carry them everywhere).
-    // Core GDN layers only: the core's QSA layers (li % 4 == 3, as the trunk counts them) hold their per-pass
-    // rows on the KV side (phase 2b-3). The D3 C workers load no adapter: no loop state there.
+    // The core's GDN layers (li % 4 != 3) hold their recurrence buffers here; the core's QSA layers (li % 4 == 3,
+    // as the trunk counts them) hold their per-pass indexer tail ring here too ([loop 2c]: per-slot through the
+    // same machinery — the ring is indexed by position mod IDX_TAIL, so interleaved slots must not share it; their
+    // K / V rows stay on the KV side, phase 2b-3). The D3 C workers load no adapter: no loop state there.
     if (loop_.passes() >= 2) {
         loop_ws_passes_ = loop_.passes() - 1;
         loop_ws_S_.assign(loop_ws_passes_, std::vector<float*>(LAYERS + 1, nullptr));
         loop_ws_conv_.assign(loop_ws_passes_, std::vector<float*>(LAYERS + 1, nullptr));
         loop_ws_pend_.assign(loop_ws_passes_, std::vector<float*>(LAYERS + 1, nullptr));
         loop_ws_rec_.assign(loop_ws_passes_, std::vector<float*>(LAYERS + 1, nullptr));
+        loop_ws_ikt_.assign(loop_ws_passes_, std::vector<float*>(LAYERS + 1, nullptr));
         size_t ws_b = 0;
         for (int lp = 0; lp < loop_ws_passes_; lp++)
             for (int il = loop_.core_start(); il < loop_.core_end(); il++) {
-                if (il % 4 == 3) continue;  // QSA layer
+                if (il % 4 == 3) {  // QSA layer: the per-slot tail ring (the trunk rebinds L.ik_tail to it)
+                    loop_ws_ikt_[lp][il] = (float*)dalloc((size_t)IDX_TAIL * IDX_HD * 4);
+                    ws_b += (size_t)IDX_TAIL * IDX_HD * 4;
+                    continue;
+                }
                 loop_ws_S_[lp][il] = (float*)dalloc((size_t)vl * DK * DV * 4);
                 loop_ws_conv_[lp][il] = (float*)dalloc((size_t)3 * ch * 4);
                 loop_ws_pend_[lp][il] = (float*)dalloc((size_t)MAXP * ch * 4);
                 loop_ws_rec_[lp][il] = (float*)dalloc((size_t)2 * MAXP * vl * DREC * 4);
                 ws_b += (size_t)vl * DK * DV * 4 + (size_t)3 * ch * 4 + (size_t)MAXP * ch * 4 + (size_t)2 * MAXP * vl * DREC * 4;
             }
-        fprintf(stderr, "[flash] GPU%d loop state: %d extra pass(es) x core GDN layers, %.1f MB workspace "
-                "(+ the same per sequence slot; alloc_slots)\n", dev_, loop_ws_passes_, (double)ws_b / 1048576.0);
+        fprintf(stderr, "[flash] GPU%d loop state: %d extra pass(es) x core layers (GDN recurrence / QSA tail rings), "
+                "%.1f MB workspace (+ the same per sequence slot; alloc_slots)\n", dev_, loop_ws_passes_, (double)ws_b / 1048576.0);
     }
     // [loop] the extra passes' QSA rows (host RAM): each extra pass's K / V rows of each core QSA layer
     // (li % 4 == 3 within the core, as the trunk counts them) in pinned host arrays indexed by absolute row
@@ -2974,7 +2981,7 @@ void Worker::alloc_state() {
     // Registered eagerly (the pool this function sized decides their rows_; the main pool's lazy pinning stays
     // the main pool's).
     if (loop_ws_passes_ > 0) {
-        const size_t row = (size_t)NKV * kv_hb(), sf4 = (size_t)NKV * 4 * kv_sf() * 4;
+        const size_t row = (size_t)NKV * kv_hb(), sf4 = (size_t)NKV * 4 * kv_sf();  // bytes per row (alloc_full's host formula)
         const int nblk = rows_ / IDX_R;
         size_t host_b = 0, dev_b = 0;
         auto hal = [&](size_t n) -> void* {
@@ -3002,9 +3009,9 @@ void Worker::alloc_state() {
                 lq.pt = (int*)dalloc((size_t)nblk * 4);
                 CUDA_CHECK(cudaMemset(lq.pt, 0xff, (size_t)nblk * 4));  // all -1: the host rows
                 lq.ikb = (bf16*)dalloc((size_t)nblk * IDX_HD * 2);
-                lq.ik_tail = (float*)dalloc((size_t)IDX_TAIL * IDX_HD * 4);
+                lq.ik_tail = loop_ws_ikt_[lp][il];  // [loop 2c] the workspace ring: per-slot through ws_state / pieces_of / ws_copy
                 lq.km = KvMap{lq.pt, lq.hk, lq.hv, lq.hks, lq.hvs};
-                dev_b += (size_t)nblk * 4 + (size_t)nblk * IDX_HD * 2 + (size_t)IDX_TAIL * IDX_HD * 4;
+                dev_b += (size_t)nblk * 4 + (size_t)nblk * IDX_HD * 2;
                 loop_qsa_.push_back(lq);
             }
         fprintf(stderr, "[flash] GPU%d loop QSA: %zu row set(s) (%d extra pass(es) x %d core QSA layers), %.2f GB host "

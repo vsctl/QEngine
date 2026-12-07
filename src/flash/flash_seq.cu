@@ -63,12 +63,13 @@ Worker::SlotState Worker::ws_state() const {
         q.S[li] = L.S; q.conv_hist[li] = L.conv_hist; q.conv_pend[li] = L.conv_pend; q.rec_pend[li] = L.rec_pend;
         q.ple_hist[li] = L.ple_hist; q.ple_pend[li] = L.ple_pend; q.ik_tail[li] = L.ik_tail;
     }
-    // [loop] the extra passes' workspace state (alloc_state; core GDN layers only)
+    // [loop] the extra passes' workspace state (alloc_state; core GDN layers + the QSA tail rings)
     for (int lp = 0; lp < loop_ws_passes_; lp++) {
         q.lS.push_back(loop_ws_S_[lp]);
         q.lconv_hist.push_back(loop_ws_conv_[lp]);
         q.lconv_pend.push_back(loop_ws_pend_[lp]);
         q.lrec_pend.push_back(loop_ws_rec_[lp]);
+        q.lik_tail.push_back(loop_ws_ikt_[lp]);
     }
     q.stepc = stepc_;
     return q;
@@ -118,6 +119,12 @@ void Worker::pieces_of(const SlotState& q, bool pend, std::vector<Piece>& out) c
                 }
             }
         }
+    // [loop 2c] the extra passes' QSA indexer tail rings (core QSA layers; per-slot like the main ik_tail above —
+    // the ring is indexed by position mod IDX_TAIL, so a shared ring would let an interleaved slot overwrite the
+    // keys a pooling step still reads)
+    for (size_t lp = 0; lp < q.lik_tail.size(); lp++)
+        for (int li = 0; li <= LAYERS; li++)
+            if (q.lik_tail[lp][li]) out.push_back({(char*)q.lik_tail[lp][li], (size_t)IDX_TAIL * IDX_HD * 4});
     if (pend) out.push_back({(char*)q.stepc, 4});
 }
 
@@ -223,6 +230,7 @@ void Worker::alloc_slots() {
             q.lconv_hist.push_back(std::vector<float*>(LAYERS + 1, nullptr));
             q.lconv_pend.push_back(std::vector<float*>(LAYERS + 1, nullptr));
             q.lrec_pend.push_back(std::vector<float*>(LAYERS + 1, nullptr));
+            q.lik_tail.push_back(std::vector<float*>(LAYERS + 1, nullptr));
         }
     }
     // [qfn-bdec-lend] one block per slot (its pieces carved at 256-byte alignment): a slot without a conversation lends
@@ -249,14 +257,15 @@ void Worker::alloc_slots() {
                 q.ple_hist[li] = get(L.ple_hist, (size_t)9 * RW * 4);
                 q.ple_pend[li] = get(L.ple_pend, (size_t)MAXP * RW * 4);
                 q.ik_tail[li] = get(L.ik_tail, (size_t)IDX_TAIL * IDX_HD * 4);
-                // [loop] the extra passes' GDN state (templates: the loop workspace, non-null on the core GDN
-                // layers only; the block carries them like the state above, so ss_claim's zeroing and the
-                // lending cover them)
+                // [loop] the extra passes' state (templates: the loop workspace, non-null on the core GDN layers and,
+                // for lik_tail, the core QSA layers only; the block carries them like the state above, so ss_claim's
+                // zeroing and the lending cover them)
                 for (int lp = 0; lp < loop_ws_passes_; lp++) {
                     q.lS[lp][li] = get(loop_ws_S_[lp][li], (size_t)vl * DK * DV * 4);
                     q.lconv_hist[lp][li] = get(loop_ws_conv_[lp][li], (size_t)3 * ch * 4);
                     q.lconv_pend[lp][li] = get(loop_ws_pend_[lp][li], (size_t)MAXP * ch * 4);
                     q.lrec_pend[lp][li] = get(loop_ws_rec_[lp][li], (size_t)2 * MAXP * vl * DREC_BYTES);
+                    q.lik_tail[lp][li] = get(loop_ws_ikt_[lp][li], (size_t)IDX_TAIL * IDX_HD * 4);
                 }
             }
             if (!pass && off) {
