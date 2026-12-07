@@ -386,6 +386,7 @@ struct Conv {
     unsigned long long used = 0, affinity = 0;
     double t_used = 0;                        // wall clock of its last use (s, steady): the idle time in the event lines
     long long steer = -1;                     // steering key it was computed with (FE::steer_key): KV / states never serve another
+    long long loop = -1;                      // [loop] loop config key it was computed with (FE::loop_key): KV / states never serve another config
     int parked = 0;                           // [qfn-ttft-park] parked replies of it (qe_park): its archive copy is never evicted
     // the disk cache (FE::dk): its file, what that file holds, when it was last queued; dk_no: a part read back for a branch, never written
     std::string dk_path;
@@ -400,6 +401,7 @@ struct Conv {
 struct Pin {
     std::vector<int> toks;
     long long steer = -1;
+    long long loop = -1;  // [loop] the conversation's loop config key (find_pin matches it like the steer one)
     std::shared_ptr<Seg> kv;
     std::shared_ptr<State> st;
     size_t bytes = 0;         // host bytes of kv + st (counted in the pin budget, not the archive's)
@@ -781,16 +783,16 @@ struct FE {
     float steer_scale = 1.f;
     std::string steer_json = "{\"default\": null, \"vectors\": []}";
     // [loop] Looped adapter (QE_LOOP_ADAPTER; loop_adapter.hpp): parsed once at create (host side), uploaded
-    // per worker before its alloc_state. loop_slot[s]: qe_set_loop's sticky per-slot override of the next
-    // start (the looped forward reads it). loop_json: qe_loop_info's answer.
+    // per worker before its alloc_state. loop_ovr: qe_set_loop's next-start override (global, like steering:
+    // the server sets it before every start; sticky until that start). loop_json: qe_loop_info's answer.
     flash::LoopAdapterFile loop_file;
     int loop_passes = 0;      // the configured T (0: no adapter loaded)
     int loop_rows = 1024;     // scratch rows per forward (QE_LOOP_MAX_ROWS; the looped forward chunks to it)
     float loop_omega = -1.f;  // -1: the file's per-layer meta.cd_omega
     int loop_thinking = 1;    // the coda's LoRA gated to the tokens from the first </think> on
     std::vector<int> loop_think;  // thinking-end token ids (default: the tokenizer's </think>)
-    struct LoopSlot { int passes = 0; float omega = -1.f; int thinking = 1; };  // 0 / -1: the engine default
-    std::vector<LoopSlot> loop_slot;  // [kMaxSlots]
+    struct LoopOvr { int passes = 0; float omega = -1.f; int thinking = -1; };  // 0 / -1: the engine default
+    LoopOvr loop_ovr;
     std::string loop_json = "{\"passes\": 0}";
     // key = vector | mode | lo | hi | scale bits (-1: off); steer_unkey decodes it
     long long steer_key() const {
@@ -798,6 +800,19 @@ struct FE {
         uint32_t b;
         memcpy(&b, &steer_scale, 4);
         return ((((((long long)steer_vec * 2 + steer_mode) * 64 + steer_lo) * 64 + steer_hi)) << 32) | b;
+    }
+    // [loop] the effective config of the next start as a prefix-reuse key (the steer_key pattern; -1: no
+    // adapter loaded, every conversation shares). Bypass (passes 1) is the stock computation: its omega and
+    // the coda gate take fixed values there, so every bypass shares one key (Strata: bypass != res_bypass
+    // drops the resume). The conversation's own key (Conv.loop) is what best() matches against.
+    long long loop_key() const {
+        if (!loop_passes) return -1;
+        int p = loop_ovr.passes > 0 ? loop_ovr.passes : loop_passes;
+        if (p < 1 || p > loop_passes) p = loop_passes;  // (qe_set_loop validates; belt and braces)
+        if (p == 1) return flash::loop_pack_key(1, -1.f, 1);
+        const float om = loop_ovr.omega >= 0.f ? loop_ovr.omega : loop_omega;
+        const int th = loop_ovr.thinking >= 0 ? loop_ovr.thinking : loop_thinking;
+        return flash::loop_pack_key(p, om, th);
     }
     static void steer_unkey(long long k, int& vec, int& mode, int& lo, int& hi, float& scale) {
         if (k < 0) { vec = -1; mode = 0; lo = 0; hi = -1; scale = 0.f; return; }
@@ -2263,9 +2278,11 @@ struct FE {
         n_pin_drop++;
         return true;
     }
-    Pin* find_pin(const int* ids, int pos, long long sk) {
+    Pin* find_pin(const int* ids, int pos, long long sk, long long lk) {
         for (auto& x : pins)
-            if (x.steer == sk && (int)x.toks.size() == pos && std::equal(x.toks.begin(), x.toks.end(), ids)) return &x;
+            if (x.steer == sk && x.loop == lk && (int)x.toks.size() == pos &&
+                std::equal(x.toks.begin(), x.toks.end(), ids))
+                return &x;
         return nullptr;
     }
     // pin the system end of slot s at pos (its rows [0, pos) are in its region, st = its committed state at pos)
@@ -2273,7 +2290,7 @@ struct FE {
         Slot& q = sl[s];
         Conv* c = q.conv;
         if (!pin_budget || !budget || !c || pos < ckpt_min || (int)q.hist.size() < pos) return;
-        if (Pin* x = find_pin(q.hist.data(), pos, c->steer)) {
+        if (Pin* x = find_pin(q.hist.data(), pos, c->steer, c->loop)) {
             x->used = ++tick;
             return;
         }
@@ -2306,6 +2323,7 @@ struct FE {
         Pin p;
         p.toks.assign(q.hist.begin(), q.hist.begin() + pos);
         p.steer = c->steer;
+        p.loop = c->loop;
         p.kv = kv;
         p.st = st;
         p.bytes = need;
@@ -2334,6 +2352,7 @@ struct FE {
         kvd::Meta m;
         int L = 0;
         long long steer = -1;  // the key of the request it was read for: its steering, in this run's numbering (the same id)
+        long long loop = -1;   // [loop] the same for its loop config (the file's tag matched this request's)
         bool whole = false;
         std::vector<std::pair<size_t, std::shared_ptr<HBlob>>> items;  // the blob's index in m, its memory
         int fd = -1;
@@ -2416,7 +2435,7 @@ struct FE {
         kvd::Job j;
         j.key = c.id;
         j.m.fp = dk_fp;
-        j.m.steer = dk_steer_id(c.steer);
+        j.m.steer = dk_steer_id(c.steer) + flash::loop_key_tag(c.loop);  // [loop] the conversation's own config: another config never reads it back
         j.m.toks = c.toks;
         j.m.ng = ng;
         const int n = c.toks.size(), kv = std::min(c.kv_n, n);
@@ -2536,7 +2555,7 @@ struct FE {
     DkPlan dk_plan(const int* ids, int n) {
         DkPlan b;
         const double t = now_ms();
-        const std::string want = dk_steer_id(steer_key());
+        const std::string want = dk_steer_id(steer_key()) + flash::loop_key_tag(loop_key());  // [loop] this request's config
         for (auto& x : dk_idx) {
             if (!x.own || t - x.fail_ms < 600000 || x.m.steer != want) continue;
             const std::vector<int>& k = x.m.toks;
@@ -2562,6 +2581,7 @@ struct FE {
         l->L = pl.L;
         l->whole = pl.whole;
         l->steer = steer_key();
+        l->loop = loop_key();  // [loop] the config the conversation gets: the file's tag already matched it
         const kvd::Meta& m = l->m;
         std::vector<size_t> use;
         uint64_t tot = 0;
@@ -2644,6 +2664,7 @@ struct FE {
         Conv d;
         d.id = next_id++;
         d.steer = l->steer;
+        d.loop = l->loop;
         d.used = ++tick;
         const std::vector<int>& k = l->m.toks;
         d.toks.assign(k.begin(), l->whole ? k.end() : k.begin() + l->L);
@@ -2825,11 +2846,13 @@ struct FE {
     struct Src { Conv* c = nullptr; int L = 0; std::shared_ptr<State> st; bool live = false; int maxm = 0; Pin* pin = nullptr; };
     Src best(const int* ids, int n, bool any_slot) {
         const long long sk = steer_key();
+        const long long lk = loop_key();  // [loop] the loop config of this request: another config's KV / states never serve it
         Src b;
         int brank = -1, maxm = 0;
         auto better = [&](int L, int rank) { return L > b.L || (L == b.L && L > 0 && rank > brank); };
         for (auto& c : convs) {
             if (c.steer != sk) continue;  // steered KV never serves an unsteered request, nor the reverse
+            if (c.loop != lk) continue;   // [loop] the same for the loop config (bypass rows are the stock rows)
             if (c.slot >= 0 && sl[c.slot].paused) continue;  // no rows on the device; its archive belongs to the slot
             if (c.slot >= 0 && sl[c.slot].fault) continue;  // failed by the NaN guard (dropped on its release)
             const bool res = c.slot >= 0;
@@ -2857,7 +2880,7 @@ struct FE {
         // a pinned prefix (host copy, like an archived checkpoint): only when no conversation offers as much
         for (auto& x : pins) {
             const int P = x.toks.size();
-            if (x.steer != sk || P >= n || P < b.L || (P == b.L && b.c)) continue;
+            if (x.steer != sk || x.loop != lk || P >= n || P < b.L || (P == b.L && b.c)) continue;
             if (!std::equal(x.toks.begin(), x.toks.end(), ids)) continue;
             maxm = std::max(maxm, P);
             b = Src{nullptr, P, x.st, false};
@@ -4256,7 +4279,6 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     // worker before its alloc_state, so the expert budget accounts for it. The pipeline stages cannot run
     // the loop (it crosses stage boundaries): refused with FLASH_PAR=pp. Inert until the looped forward
     // lands; the server sees it through qe_loop_passes / qe_loop_info / qe_set_loop.
-    e->loop_slot.assign(kMaxSlots, FE::LoopSlot{});
     if (const char* lf = env_str("QE_LOOP_ADAPTER"); lf && *lf) {
         if (par == flash_pp::Par::PP) {
             fprintf(stderr, "qflash: QE_LOOP_ADAPTER is not supported by the pipeline stages (FLASH_PAR=pp): not started\n");
@@ -4302,9 +4324,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         char lb[900];
         std::snprintf(lb, sizeof lb,
                       "{\"passes\": %d, \"core\": [%d, %d), \"coda\": \"%s\", \"cd_omega\": %s, \"cd_thinking\": %d, "
-                      "\"think_ids\": [%s], \"max_rows\": %d, \"file\": \"%s\"}",
+                      "\"think_ids\": [%s], \"max_rows\": %d, \"bypass_effort_off\": %s, \"file\": \"%s\"}",
                       lp, e->loop_file.core_start, e->loop_file.core_end, e->loop_file.coda.c_str(), om.c_str(),
-                      e->loop_thinking, ids.c_str(), e->loop_rows, path.c_str());
+                      e->loop_thinking, ids.c_str(), e->loop_rows,
+                      e->loop_file.bypass_effort_off ? "true" : "false", path.c_str());
         e->loop_json = lb;
         fprintf(stderr, "[qflash] loop adapter: %s (cd_omega %s, cd_thinking %d, %d scratch rows; %s)\n",
                 e->loop_file.summary.c_str(), om.c_str(), e->loop_thinking, e->loop_rows, lf);
@@ -5461,17 +5484,20 @@ const char* qe_steer_info(void* p) { return ((FE*)p)->steer_json.c_str(); }
 // [loop] Looped adapter (QE_LOOP_ADAPTER): the configured T (0: no adapter loaded); qe_loop_info: its JSON.
 int qe_loop_passes(void* p) { return ((FE*)p)->loop_passes; }
 const char* qe_loop_info(void* p) { return ((FE*)p)->loop_json.c_str(); }
-// [loop] A slot's loop config of its next start (sticky until that start / qe_release): passes 0 = the engine
-// default, 1 = bypass (the stock path), 2..T = extra recurrent passes over the core; omega -1 = the file's
-// per-layer meta.cd_omega, else [0, 1]; thinking 1 = the coda's LoRA gated to the tokens from the first
-// </think> on, 0 = every token. Without an adapter loaded every call is a no-op (the engine runs stock).
-void qe_set_loop(void* p, int slot, int passes, float omega, int thinking) {
+// [loop] The next start's loop config (global, like qe_set_steering_ex: the server sets it before every
+// start; sticky until that start): passes 0 = the engine default, 1 = bypass (the stock path), 2..T extra
+// recurrent passes; omega -1 = the file's per-layer meta.cd_omega, else [0, 1]; thinking -1 = the engine
+// default, 1 = the coda's LoRA gated to the tokens from the first </think> on, 0 = every token. A request
+// with thinking off passes passes=1 when qe_loop_info reports bypass_effort_off (Strata's mapping). The
+// effective config keys prefix reuse (FE::loop_key): another config's KV / states never serve it. Without
+// an adapter loaded every call is a no-op (the engine runs stock); an invalid value leaves it unchanged.
+void qe_set_loop(void* p, int passes, float omega, int thinking) {
     FE* e = (FE*)p;
-    if (slot < 0 || slot >= (int)e->loop_slot.size()) return;
-    FE::LoopSlot& s = e->loop_slot[slot];
-    s.passes = passes;
-    s.omega = omega;
-    s.thinking = thinking;
+    if (!e->loop_passes) return;
+    if (passes < 0 || passes > e->loop_passes) return;
+    if (omega < -1.f || (omega != -1.f && (!std::isfinite(omega) || omega < 0.f || omega > 1.f))) return;
+    if (thinking < -1 || thinking > 1) return;
+    e->loop_ovr = FE::LoopOvr{passes, omega, thinking};
 }
 
 void qe_set_sampling(void* p, float temperature, float top_p, int top_k, float min_p, unsigned long long seed) {
@@ -5567,6 +5593,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     const double ts_drain = FE::now_ms();
     e->no_ahead = false;
     const long long sk = e->steer_key();  // qe_set_steering before the start (the server sets it for every request)
+    const long long lk = e->loop_key();   // [loop] qe_set_loop before the start (the server sets it for every request too)
     e->k = std::max(0, std::min(k, std::min(e->kmax, MAXP - 1)));  // (a verify step holds <= MAXP rows: re-review R3)
     if (e->k > 0) for (int r = 0; r < e->ng; r++) e->W[r]->dfl_set_mtp_k(e->k);  // [q35-dflash-build] (host-side value)
     FE::Pf pf;
@@ -5585,6 +5612,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         Conv d;
         d.id = e->next_id++;
         d.steer = sk;
+        d.loop = lk;  // [loop] the config this conversation's rows are computed with (best() matches it)
         if (from) {
             kve::fork_from(d, *from->c, ids, from->L);
         }

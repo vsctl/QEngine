@@ -23,6 +23,8 @@
 //     so they are CPU-unit-testable (tests/loop_adapter_unit.cpp) and the device side only uploads;
 //   - set_flags keeps Strata's host sync for parity; the CUDA-graph path replaces it (phase 2).
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,42 @@ namespace flash {
 
 constexpr int kLoopMaxRank = 128;     // Strata's kMaxRank: mixer and LoRA rank cap
 constexpr float kLoopLoraScale = 0.25f;  // Strata's kLoraScale: y += 0.25 * B (A x)
+
+// ---- the loop config key (prefix reuse; the steer_key pattern of flash_capi.cpp): the effective config of a
+// conversation's next start, packed into a long long. -1: no adapter loaded (every conversation shares). Bypass
+// (passes 1) is the stock computation, so its omega and the coda gate take fixed values: every bypass shares.
+// Layout: [62:60] passes (1..7), [59] thinking gate, [31:0] the omega float's bits (0xffffffff: the file default).
+inline long long loop_pack_key(int passes, float omega, int thinking) {
+    uint32_t ob = 0xffffffffu;
+    if (omega >= 0.f) memcpy(&ob, &omega, 4);
+    return ((long long)(passes & 7) << 60) | ((long long)(thinking & 1) << 59) | (long long)ob;
+}
+inline void loop_unkey(long long k, int& passes, float& omega, int& thinking) {
+    if (k < 0) {
+        passes = 1;
+        omega = -1.f;
+        thinking = 1;
+        return;
+    }
+    passes = (int)((k >> 60) & 7);
+    thinking = (int)((k >> 59) & 1);
+    const uint32_t ob = (uint32_t)(k & 0xffffffffu);
+    float om = 0.f;
+    memcpy(&om, &ob, 4);
+    omega = ob == 0xffffffffu ? -1.f : om;
+}
+// the key as the disk cache's file tag (Meta.steer carries it after the steering id; "": no adapter, as before)
+inline std::string loop_key_tag(long long k) {
+    if (k < 0) return "";
+    int p = 0, th = 0;
+    float om = 0.f;
+    loop_unkey(k, p, om, th);
+    uint32_t ob = 0;
+    if (om >= 0.f) memcpy(&ob, &om, 4);
+    char b[64];
+    std::snprintf(b, sizeof b, "|loop:%d:%08x:%d", p, ob, th);
+    return b;
+}
 
 // bf16 -> fp32 by bit shift (the adapter's tensors are BF16; the kernels are fp32)
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n);
@@ -60,6 +98,8 @@ struct LoopAdapterFile {
     std::vector<LoopLora> core;             // [(pass-1) * core_len + il] * 2 + kind (0 attn, 1 mlp)
     std::vector<LoopLora> coda_lora;        // [coda layer] * 2 + kind
     std::vector<float> cd_omega;            // per coda layer, clamped to [0, 1]
+    bool bypass_effort_off = false;  // metadata: a request with thinking off bypasses the whole loop (the server
+                                     // maps it to passes 1, as Strata's host does; qe_loop_info reports it)
     std::string summary;
 };
 

@@ -182,13 +182,17 @@ int qe_capture(void* e, const int* ids, int n, int r0, float* out);
 // ======================================================= TIER "loop": looped adapter (optional)
 // QE_LOOP_ADAPTER=<file> at qe_create: the loop add-on (Strata's Apache-2.0 Qwen4-35B-A3B-Loop; cited in
 // src/flash/loop_adapter.hpp, not redistributed). qe_loop_passes: the configured T (0: no adapter).
-// qe_loop_info: its JSON. qe_set_loop: a slot's config of its next start (sticky until that start /
-// qe_release): passes 0 = the engine default, 1 = bypass (stock), 2..T extra recurrent passes; omega -1 =
-// the file's default, else [0, 1]; thinking 1 = the coda gated to the tokens from the first </think> on.
-// Without an adapter loaded every call is a no-op (the engine runs stock).
+// qe_loop_info: its JSON (also reports bypass_effort_off). qe_set_loop: the next start's loop config
+// (global, like the steering one: the server sets it before every start; sticky until that start):
+// passes 0 = the engine default, 1 = bypass (stock), 2..T extra recurrent passes; omega -1 = the file's
+// default, else [0, 1]; thinking -1 = the engine default, 1 = the coda gated to the tokens from the
+// first </think> on, 0 = every token. A request with thinking off passes passes=1 when the JSON reports
+// bypass_effort_off. The effective config keys prefix reuse: a conversation's KV / states never serve
+// another config (bypass rows are the stock rows and share one key). Invalid values leave the config
+// unchanged. Without an adapter loaded every call is a no-op (the engine runs stock).
 int qe_loop_passes(void* e);
 const char* qe_loop_info(void* e);
-void qe_set_loop(void* e, int slot, int passes, float omega, int thinking);
+void qe_set_loop(void* e, int passes, float omega, int thinking);
 
 // ======================================================= TIER 11 "stats": per-request statistics (optional)
 // draft statistics of a slot since its creation: out[5] = {verify steps, MTP drafted, MTP accepted, lookup drafted,

@@ -183,6 +183,52 @@ int main() {
         EXPECT(f.core[0].in == kD && f.core[0].out == kD && f.core[0].rank == kR);
         EXPECT(f.cd_omega.size() == 3);
         EXPECT(f.cd_omega[0] == 0.5f && f.cd_omega[1] == 0.0f && f.cd_omega[2] == 1.0f);
+        EXPECT(!f.bypass_effort_off);  // the synthetic file does not carry the key
+    }
+
+    // ---- bypass_effort_off from metadata ("true" / "1"; absent: false)
+    {
+        Writer w = make_ok();
+        w.meta["bypass_effort_off"] = "true";
+        std::string path = tmpfile("bypass");
+        w.write(path);
+        LoopAdapterFile f;
+        std::string err;
+        EXPECT(parse_ok(path, 2, f, err));
+        EXPECT(f.bypass_effort_off);
+        Writer w2 = make_ok();
+        w2.meta["bypass_effort_off"] = "1";
+        std::string path2 = tmpfile("bypass1");
+        w2.write(path2);
+        LoopAdapterFile f2;
+        EXPECT(parse_ok(path2, 2, f2, err));
+        EXPECT(f2.bypass_effort_off);
+    }
+
+    // ---- the loop config key: pack / unkey round-trip, distinctness, tags
+    {
+        int p, th;
+        float om;
+        flash::loop_unkey(-1, p, om, th);
+        EXPECT(p == 1 && om == -1.f && th == 1);  // no adapter: the stock computation
+        const long long k1 = flash::loop_pack_key(2, 0.5f, 1);
+        const long long k2 = flash::loop_pack_key(2, 0.5f, 0);
+        const long long k3 = flash::loop_pack_key(3, -1.f, 1);
+        const long long k4 = flash::loop_pack_key(2, 0.0f, 1);
+        EXPECT(k1 != k2 && k1 != k3 && k1 != k4 && k2 != k3);
+        EXPECT(k1 > 0 && k2 > 0 && k3 > 0 && k4 > 0);  // never the -1 sentinel
+        flash::loop_unkey(k1, p, om, th);
+        EXPECT(p == 2 && th == 1 && om == 0.5f);
+        flash::loop_unkey(k2, p, om, th);
+        EXPECT(p == 2 && th == 0 && om == 0.5f);
+        flash::loop_unkey(k3, p, om, th);
+        EXPECT(p == 3 && th == 1 && om == -1.f);
+        flash::loop_unkey(k4, p, om, th);
+        EXPECT(p == 2 && th == 1 && om == 0.0f);
+        EXPECT(flash::loop_key_tag(-1).empty());
+        EXPECT(!flash::loop_key_tag(k1).empty());
+        EXPECT(flash::loop_key_tag(k1) == flash::loop_key_tag(k1));
+        EXPECT(flash::loop_key_tag(k1) != flash::loop_key_tag(k2));
     }
 
     // ---- T=3 parses the same file (it carries pass_1 and pass_2)
@@ -251,6 +297,7 @@ int main() {
             EXPECT(f.coda_lora.size() == (size_t)12 * 2);
             EXPECT(f.cd_omega.size() >= 12);
             for (float v : f.cd_omega) EXPECT(v >= 0.0f && v <= 1.0f);
+            EXPECT(f.bypass_effort_off);  // the file's metadata: a thinking-off request bypasses the loop
             fprintf(stderr, "  real file: %s\n", f.summary.c_str());
         } else {
             fprintf(stderr, "  real file FAILED: %s\n", err.c_str());

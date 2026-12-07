@@ -103,7 +103,7 @@ SIGS = {
     "qe_steer_info": (c_char_p, [c_void_p]),
     "qe_loop_passes": (c_int, [c_void_p]),
     "qe_loop_info": (c_char_p, [c_void_p]),
-    "qe_set_loop": (None, [c_void_p, c_int, c_int, c_float, c_int]),
+    "qe_set_loop": (None, [c_void_p, c_int, c_float, c_int]),
     "qe_capture": (c_int, [c_void_p, P_int, c_int, c_int, ctypes.POINTER(c_float)]),
     "qe_set_penalty": (None, [c_void_p, c_float, c_float, P_int, c_int]),
     "qe_set_no_lookup": (None, [c_void_p, c_int, c_int]),
@@ -345,12 +345,15 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         """The configured loop T (0: no adapter loaded)."""
         return int(self.lib.qe_loop_passes(self.h)) if "qe_loop_passes" in self.fns else 0
 
-    def set_loop(self, slot, passes=0, omega=-1.0, thinking=1):
-        """qe_set_loop: a slot's loop config of its next start (sticky until that start / release). passes 0 = the
-        engine default, 1 = bypass (stock); omega -1 = the file's per-layer cd_omega, else [0, 1]; thinking 1 = the
-        coda gated to the tokens from the first </think> on. No-op without the adapter."""
+    def set_loop(self, passes=0, omega=-1.0, thinking=-1):
+        """qe_set_loop: the next start's loop config (global, like set_steering: set it before every start; sticky
+        until that start). passes 0 = the engine default, 1 = bypass (stock), 2..T extra recurrent passes; omega
+        -1 = the file's per-layer cd_omega, else [0, 1]; thinking -1 = the engine default, 1 = the coda gated to
+        the tokens from the first </think> on, 0 = every token. A thinking-off request passes passes=1 when
+        loop_info() reports bypass_effort_off. The effective config keys prefix reuse. No-op without the adapter;
+        an invalid value leaves the config unchanged."""
         if "qe_set_loop" in self.fns:
-            self.lib.qe_set_loop(self.h, int(slot), int(passes), float(omega), int(thinking))
+            self.lib.qe_set_loop(self.h, int(passes), float(omega), int(thinking))
 
     # ------------------------------------------------------------------ sequences
     def set_sampling(self, temperature, top_p=1.0, top_k=40, min_p=0.0, seed=0):

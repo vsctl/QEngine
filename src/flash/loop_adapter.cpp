@@ -93,6 +93,8 @@ bool parse_loop_adapter(const std::string& path, const std::string& coda, int pa
     out.core_end = c1 + 1;  // exclusive, as Strata's core_end_
     out.coda_n = d1 - d0 + 1;
     out.coda = coda;
+    auto bit = meta.find("bypass_effort_off");
+    out.bypass_effort_off = bit != meta.end() && (bit->second == "true" || bit->second == "1");
     if (out.core_start < 0 || out.core_end + out.coda_n != n_layers) {
         err = "loop: the file's layer ranges do not fit this model's " + std::to_string(n_layers) + " layers";
         return false;
