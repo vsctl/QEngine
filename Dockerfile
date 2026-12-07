@@ -120,7 +120,10 @@ RUN --mount=type=cache,target=/root/.cache/pip,id=qengine-pip \
     fi
 
 WORKDIR /app
-COPY server ./server
+# NOTE: `COPY server` is deliberately NOT here. server/ is the volatile layer (edited far more often than the
+# engine or deps); it is copied LAST (see below the entrypoint) so an edit invalidates only that one COPY and
+# never the apt/pip/library layers above. It used to sit here, right above the libcublas apt RUN, so every
+# server edit re-ran apt-get and needed the network — the bug this reorder fixes.
 COPY --from=build /src/build/libqengine.so ./build/libqengine.so
 # Qwen3.8-Flash-Next engine: picked by the server when QE_MODEL points to a Flash-Next directory
 COPY --from=build /src/build/libqflash.so ./build/libqflash.so
@@ -146,8 +149,9 @@ COPY --from=build /src/inklingout/ ./build_srv/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
 # the DSV4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
 RUN for d in build_dsv4 build_gptoss build_srv; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
-# This RUN sits AFTER `COPY server`, so any server/ edit re-runs it — the cache mounts (shared id=qengine-apt
-# with the other apt RUNs) let it install libcublas from the cache, offline, instead of re-downloading.
+# libcublas install. `COPY server` now comes AFTER this RUN (below the entrypoint), so a server/ edit does not
+# re-run it; the cache mounts (shared id=qengine-apt with the other apt RUNs) let a src/engine edit install it
+# from the cache, offline, instead of re-downloading.
 RUN --mount=type=cache,target=/var/cache/apt/archives,id=qengine-apt \
     --mount=type=cache,target=/var/lib/apt/lists,id=qengine-apt-lists \
     if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
@@ -166,6 +170,10 @@ COPY vectors ./vectors
 # warning, less tested).
 COPY docker/qengine-entrypoint /usr/local/bin/qengine-entrypoint
 RUN chmod +x /usr/local/bin/qengine-entrypoint
+
+# server/ LAST: the volatile layer. An edit here invalidates only this COPY — every apt/pip/library layer above
+# is already cached, so a server-only rebuild needs no network. (See the note at WORKDIR /app.)
+COPY server ./server
 
 # gemm tune table, KV split and stats live in ~/.cache/qengine (keep it in a volume: the
 # first start without it tunes the GEMMs, which takes a while)
