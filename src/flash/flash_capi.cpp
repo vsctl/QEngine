@@ -780,6 +780,18 @@ struct FE {
     std::vector<uint64_t> steer_hash;  // --disk-cache: what each vector applies (kvd::steer_id), only when the tier is asked for
     float steer_scale = 1.f;
     std::string steer_json = "{\"default\": null, \"vectors\": []}";
+    // [loop] Looped adapter (QE_LOOP_ADAPTER; loop_adapter.hpp): parsed once at create (host side), uploaded
+    // per worker before its alloc_state. loop_slot[s]: qe_set_loop's sticky per-slot override of the next
+    // start (the looped forward reads it). loop_json: qe_loop_info's answer.
+    flash::LoopAdapterFile loop_file;
+    int loop_passes = 0;      // the configured T (0: no adapter loaded)
+    int loop_rows = 1024;     // scratch rows per forward (QE_LOOP_MAX_ROWS; the looped forward chunks to it)
+    float loop_omega = -1.f;  // -1: the file's per-layer meta.cd_omega
+    int loop_thinking = 1;    // the coda's LoRA gated to the tokens from the first </think> on
+    std::vector<int> loop_think;  // thinking-end token ids (default: the tokenizer's </think>)
+    struct LoopSlot { int passes = 0; float omega = -1.f; int thinking = 1; };  // 0 / -1: the engine default
+    std::vector<LoopSlot> loop_slot;  // [kMaxSlots]
+    std::string loop_json = "{\"passes\": 0}";
     // key = vector | mode | lo | hi | scale bits (-1: off); steer_unkey decodes it
     long long steer_key() const {
         if (steer_vec < 0) return -1;
@@ -4238,6 +4250,65 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     if (e->steer.size() > 4096) { fprintf(stderr, "qflash: steering: more than 4096 vectors\n"); delete e; return nullptr; }
     static_assert(LAYERS <= 64, "steer_key: 6 bits per layer index");
     qe_set_steering_ex(e, -2, 1.f, -1, -1, -1);
+    // [loop] QE_LOOP_ADAPTER: the looped adapter (Strata's Apache-2.0 add-on for Qwen4-35B-A3B; cited in
+    // loop_adapter.hpp, never redistributed). Parsed + validated here against this build's dims — a file
+    // that does not fit the model (or a build without the loop's dims) refuses the start. Uploaded per
+    // worker before its alloc_state, so the expert budget accounts for it. The pipeline stages cannot run
+    // the loop (it crosses stage boundaries): refused with FLASH_PAR=pp. Inert until the looped forward
+    // lands; the server sees it through qe_loop_passes / qe_loop_info / qe_set_loop.
+    e->loop_slot.assign(kMaxSlots, FE::LoopSlot{});
+    if (const char* lf = env_str("QE_LOOP_ADAPTER"); lf && *lf) {
+        if (par == flash_pp::Par::PP) {
+            fprintf(stderr, "qflash: QE_LOOP_ADAPTER is not supported by the pipeline stages (FLASH_PAR=pp): not started\n");
+            delete e;
+            return nullptr;
+        }
+        const char* lc = env_str("QE_LOOP_CODA");
+        std::string err;
+        e->loop_rows = std::max(MAXP, env_int("QE_LOOP_MAX_ROWS", 1024));
+        const int lp = env_int("QE_LOOP_PASSES", 2);
+        if (!flash::parse_loop_adapter(lf, lc && *lc ? lc : "universal", lp, H, HC, LAYERS, e->loop_file, err)) {
+            fprintf(stderr, "qflash: %s\n", err.c_str());
+            delete e;
+            return nullptr;
+        }
+        e->loop_passes = lp;
+        e->loop_omega = (float)env_double("QE_LOOP_CD_OMEGA", -1.0);
+        e->loop_thinking = env_int("QE_LOOP_CD_THINKING", 1);
+        if (const char* ti = env_str("QE_LOOP_CD_THINK_IDS"); ti && *ti) {
+            for (const char* p = ti;; ) {
+                const char* c = strchr(p, ',');
+                const std::string one(p, c ? (size_t)(c - p) : strlen(p));
+                try {
+                    if (!one.empty()) e->loop_think.push_back(std::stoi(one));
+                } catch (std::exception&) {
+                    fprintf(stderr, "qflash: QE_LOOP_CD_THINK_IDS: bad id '%s' (skipped)\n", one.c_str());
+                }
+                if (!c) break;
+                p = c + 1;
+            }
+        }
+        if (e->loop_think.empty()) e->loop_think.push_back(248069);  // </think>
+        // qe_loop_info's JSON (the path escaped: it can carry quotes and backslashes)
+        std::string path;
+        for (const char* p = lf;; ++p) {
+            if (*p == '"' || *p == '\\') path += '\\';
+            path += *p;
+            if (!*p) break;
+        }
+        const std::string om = e->loop_omega >= 0.f ? std::to_string(e->loop_omega) : "\"file\"";
+        std::string ids;
+        for (size_t i = 0; i < e->loop_think.size(); i++) ids += (i ? ", " : "") + std::to_string(e->loop_think[i]);
+        char lb[900];
+        std::snprintf(lb, sizeof lb,
+                      "{\"passes\": %d, \"core\": [%d, %d), \"coda\": \"%s\", \"cd_omega\": %s, \"cd_thinking\": %d, "
+                      "\"think_ids\": [%s], \"max_rows\": %d, \"file\": \"%s\"}",
+                      lp, e->loop_file.core_start, e->loop_file.core_end, e->loop_file.coda.c_str(), om.c_str(),
+                      e->loop_thinking, ids.c_str(), e->loop_rows, path.c_str());
+        e->loop_json = lb;
+        fprintf(stderr, "[qflash] loop adapter: %s (cd_omega %s, cd_thinking %d, %d scratch rows; %s)\n",
+                e->loop_file.summary.c_str(), om.c_str(), e->loop_thinking, e->loop_rows, lf);
+    }
     // expert groups per card: the split (one weight per GPU), else the default for the GPU count (3: 176,160,176)
     std::vector<double> wts = default_group_weights(e->ng);  // (one weight per GPU: 4 cards equal)
     if (split_s && *split_s) {
@@ -4948,6 +5019,12 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                     const double b = secs();
                     // the expert budget (alloc_state) reads the free device memory: after the host registrations
                     ng_done.wait();
+                    // [loop] the adapter's device weights (before alloc_state: the expert budget accounts for them)
+                    if (e->loop_passes) {
+                        std::string lerr;
+                        CHECK(e->W[r]->loop().load(e->loop_file, e->loop_rows, e->devs[r], lerr),
+                              "loop adapter on GPU%d: %s", e->devs[r], lerr.c_str());
+                    }
                     const double c = secs();
                     e->W[r]->alloc_state();
                     fprintf(stderr, "[qflash %.0fs] GPU%d: weights %.1f s, wait for the n-gram table %.1f s, state + expert groups %.1f s\n",
@@ -5380,6 +5457,22 @@ int qe_set_steering_ex(void* p, int vec, float scale, int mode, int lo, int hi) 
 }
 int qe_set_steering(void* p, int vec, float scale) { return qe_set_steering_ex(p, vec, scale, -1, -1, -1); }
 const char* qe_steer_info(void* p) { return ((FE*)p)->steer_json.c_str(); }
+
+// [loop] Looped adapter (QE_LOOP_ADAPTER): the configured T (0: no adapter loaded); qe_loop_info: its JSON.
+int qe_loop_passes(void* p) { return ((FE*)p)->loop_passes; }
+const char* qe_loop_info(void* p) { return ((FE*)p)->loop_json.c_str(); }
+// [loop] A slot's loop config of its next start (sticky until that start / qe_release): passes 0 = the engine
+// default, 1 = bypass (the stock path), 2..T = extra recurrent passes over the core; omega -1 = the file's
+// per-layer meta.cd_omega, else [0, 1]; thinking 1 = the coda's LoRA gated to the tokens from the first
+// </think> on, 0 = every token. Without an adapter loaded every call is a no-op (the engine runs stock).
+void qe_set_loop(void* p, int slot, int passes, float omega, int thinking) {
+    FE* e = (FE*)p;
+    if (slot < 0 || slot >= (int)e->loop_slot.size()) return;
+    FE::LoopSlot& s = e->loop_slot[slot];
+    s.passes = passes;
+    s.omega = omega;
+    s.thinking = thinking;
+}
 
 void qe_set_sampling(void* p, float temperature, float top_p, int top_k, float min_p, unsigned long long seed) {
     FE* e = (FE*)p;

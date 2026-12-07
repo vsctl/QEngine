@@ -179,6 +179,17 @@ const char* qe_steer_info(void* e);
 // mean layer-output residual over positions [r0, n) of an unsteered scratch prefill -> out[layers][hidden]
 int qe_capture(void* e, const int* ids, int n, int r0, float* out);
 
+// ======================================================= TIER "loop": looped adapter (optional)
+// QE_LOOP_ADAPTER=<file> at qe_create: the loop add-on (Strata's Apache-2.0 Qwen4-35B-A3B-Loop; cited in
+// src/flash/loop_adapter.hpp, not redistributed). qe_loop_passes: the configured T (0: no adapter).
+// qe_loop_info: its JSON. qe_set_loop: a slot's config of its next start (sticky until that start /
+// qe_release): passes 0 = the engine default, 1 = bypass (stock), 2..T extra recurrent passes; omega -1 =
+// the file's default, else [0, 1]; thinking 1 = the coda gated to the tokens from the first </think> on.
+// Without an adapter loaded every call is a no-op (the engine runs stock).
+int qe_loop_passes(void* e);
+const char* qe_loop_info(void* e);
+void qe_set_loop(void* e, int slot, int passes, float omega, int thinking);
+
 // ======================================================= TIER 11 "stats": per-request statistics (optional)
 // draft statistics of a slot since its creation: out[5] = {verify steps, MTP drafted, MTP accepted, lookup drafted,
 // lookup accepted}; the server prints their difference over a request (server/engine_stats.py, QE_STATS_LOG)

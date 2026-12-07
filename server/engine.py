@@ -101,6 +101,9 @@ SIGS = {
     "qe_set_steering": (c_int, [c_void_p, c_int, c_float]),
     "qe_set_steering_ex": (c_int, [c_void_p, c_int, c_float, c_int, c_int, c_int]),
     "qe_steer_info": (c_char_p, [c_void_p]),
+    "qe_loop_passes": (c_int, [c_void_p]),
+    "qe_loop_info": (c_char_p, [c_void_p]),
+    "qe_set_loop": (None, [c_void_p, c_int, c_int, c_float, c_int]),
     "qe_capture": (c_int, [c_void_p, P_int, c_int, c_int, ctypes.POINTER(c_float)]),
     "qe_set_penalty": (None, [c_void_p, c_float, c_float, P_int, c_int]),
     "qe_set_no_lookup": (None, [c_void_p, c_int, c_int]),
@@ -156,7 +159,8 @@ GROUPS = {
 }
 SINGLE = ("qe_par_info", "qe_host_mem_info", "qe_graph_info", "qe_set_exit_hook", "qe_vocab", "qe_num_slots", "qe_pool_tokens", "qe_kv_in_ram", "qe_can_admit", "qe_pause_for", "qe_set_limit", "qe_warmup",
           "qe_reset", "qe_set_lookahead", "qe_ban_tokens", "qe_force", "qe_cut_after",
-          "qe_logits_batched", "qe_logits_top")
+          "qe_logits_batched", "qe_logits_top",
+          "qe_loop_passes", "qe_loop_info", "qe_set_loop")
 
 
 def bind(lib):
@@ -324,6 +328,29 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         return [g for g, ok in self.caps.items() if not ok] + [f for f in SINGLE if f not in self.fns]
 
     # activation steering: steer_info / set_steering / capture come from server/steering.py (SteeringMixin)
+
+    # [loop] Looped adapter (QE_LOOP_ADAPTER at qe_create): loop_info / loop_passes / set_loop bind the
+    # optional "loop" tier (qe_loop_passes / qe_loop_info / qe_set_loop); all no-op without an adapter.
+
+    def loop_info(self):
+        """The looped adapter's config (JSON of qe_loop_info: passes, core range, coda, cd_omega, think ids); {} without one."""
+        if "qe_loop_info" not in self.fns:
+            return {}
+        try:
+            return json.loads(self.lib.qe_loop_info(self.h).decode() or "{}")
+        except (ValueError, AttributeError, TypeError):
+            return {}
+
+    def loop_passes(self):
+        """The configured loop T (0: no adapter loaded)."""
+        return int(self.lib.qe_loop_passes(self.h)) if "qe_loop_passes" in self.fns else 0
+
+    def set_loop(self, slot, passes=0, omega=-1.0, thinking=1):
+        """qe_set_loop: a slot's loop config of its next start (sticky until that start / release). passes 0 = the
+        engine default, 1 = bypass (stock); omega -1 = the file's per-layer cd_omega, else [0, 1]; thinking 1 = the
+        coda gated to the tokens from the first </think> on. No-op without the adapter."""
+        if "qe_set_loop" in self.fns:
+            self.lib.qe_set_loop(self.h, int(slot), int(passes), float(omega), int(thinking))
 
     # ------------------------------------------------------------------ sequences
     def set_sampling(self, temperature, top_p=1.0, top_k=40, min_p=0.0, seed=0):

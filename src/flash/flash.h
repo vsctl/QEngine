@@ -30,6 +30,7 @@
 #include "../kernels/head4r.cuh"
 #include "../safetensors.h"
 #include "graph_oom.h"
+#include "loop_adapter.cuh"
 #include <sys/stat.h>
 
 // [q35-mtpft] tuned MTP weights over the checkpoint's (same tensor names, BF16; tools/q35_mtp_train.py): opened last
@@ -603,6 +604,12 @@ public:
     // commit: rows of the PREVIOUS forward that become state (DeltaNet, PLE conv); -1 = all of them
     void forward(const int* tokens, int pos, int m, const bf16* ple_rows, int* out, float* logits_host = nullptr,
                  int commit = -1);
+    // [loop] Looped adapter (QE_LOOP_ADAPTER; loop_adapter.hpp): the extra recurrent passes over the core
+    // layers + the coda LoRA. Uploaded at qe_create, before this worker's alloc_state (the expert budget
+    // accounts for it). passes() == 0 = off and every path runs stock. The looped trunk and its per-pass
+    // state land with the forward wiring; until then the weights sit on the card unused.
+    LoopAdapter& loop() { return loop_; }
+    const LoopAdapter& loop() const { return loop_; }
     // pipeline stages (Plan::pp): where the next call (forward / prefill / prefill_batch / batch_launch) takes the residual
     // rows [m][RW] from (in, ignored on the first stage) and puts its own (out, ignored on the last stage). Each is pinned
     // host memory (host staging: D2H + H2D) or the consumer stage's receive buffer on its card (P2P, pp_rx: one copy); in
@@ -2349,6 +2356,8 @@ private:
     void steer(int li, int m, const int* rslot, cudaStream_t s, float* R, const float* inj, float* y);
     void steer_mark(int li, const int* rslot) { if (steer_w_ && li >= steer_lo_ && li <= steer_hi_) { steer_pend_ = li; steer_prs_ = rslot; } }
     void steer_flush(int m);  // a pending layer-output steering as the separate kernel (before the pending update)
+    // [loop] the adapter's device weights (loop(): public, next to forward()); see its declaration there
+    LoopAdapter loop_;
 };
 
 // expert cache statistics of all cards: per decode launch misses summed over the cards (steps aligned)

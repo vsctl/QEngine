@@ -1513,7 +1513,7 @@ class Generator:
                          host_memory=host_mem() if host_mem else {},
                          graphs=graph_info() if graph_info else {},
                          thinking=self.think_snapshot(), history_drops=self.drop_log.stats(),
-                         steering=self.steer_stats(), version=version, build=build)
+                         steering=self.steer_stats(), loop=self.loop_stats(), version=version, build=build)
             clash = base.keys() & extra.keys()  # a shadowed metrics key breaks the dashboards (see history_drops)
             assert not clash, f"/api/stats keys shadow metrics keys: {sorted(clash)}"
             return dict(base, **extra)
@@ -1896,6 +1896,11 @@ class Generator:
         st = getattr(self, "steer", None) or {}
         return {"enabled": bool(st.get("vectors")), "default": st.get("default"), "default_active": st.get("default") is not None,
                 "vectors": [v.get("name") for v in st.get("vectors", [])], "dropped": st.get("dropped", [])}
+
+    def loop_stats(self):
+        """/api/stats loop: the looped adapter's config (qe_loop_info's JSON; {"enabled": false} without one)"""
+        li = getattr(self, "loop", None) or {}
+        return dict({"enabled": bool(li.get("passes"))}, **li)
 
     def pf_progress(self, jobs, others=()):
         """Live prefill progress for /api/stats (qetop, dashboard), after each prefill chunk / shared batch: the prompt rows
@@ -4454,10 +4459,15 @@ def build_app(gen: Generator, args):
     app = FastAPI()
     model_name = args.served_name
     gen.steer = gen.engine.steer_info()  # activation steering vectors loaded by the engine (server/steering.py)
+    gen.loop = gen.engine.loop_info() if hasattr(gen.engine, "loop_info") else {}  # [loop] the looped adapter's config
 
     @app.get("/v1/steering")
     async def steering():
         return gen.steer
+
+    @app.get("/v1/loop")
+    async def loop():
+        return gen.loop
 
     @app.get("/health")
     async def health():
@@ -5174,6 +5184,22 @@ def parse_args(argv=None):
                          "Env: INK_DENSE8=1 (int8) / 0 (g15); the flag wins")
     ap.add_argument("--mtp-k", type=int, default=None,
                     help="max MTP drafts per step (adaptive; default per model: 27B 7, Flash-Next 3)")
+    g = ap.add_argument_group("looped adapter (Qwen4-35B-A3B; sets the engine's $QE_LOOP_* variables)")
+    g.add_argument("--loop-adapter", default=None,
+                    help="the loop add-on's safetensors file (Strata's Apache-2.0 Qwen4-35B-A3B-Loop; the URL and "
+                         "sha256 are cited in src/flash/loop_adapter.hpp). The engine loads it at start and refuses "
+                         "the start on a file that does not fit the model's dims")
+    g.add_argument("--loop-passes", type=int, default=None,
+                    help="default loop passes per request (2 or 3; a request's loop_passes overrides; 1 = bypass = "
+                         "the stock path)")
+    g.add_argument("--loop-cd-omega", type=float, default=None,
+                    help="coda LoRA strength for requests that send none (-1: the file's per-layer values)")
+    g.add_argument("--loop-cd-thinking", type=int, default=None,
+                    help="1: the coda's LoRA gated to the tokens from the first </think> on (default); 0: every token")
+    g.add_argument("--loop-cd-think-ids", default=None,
+                    help="comma-separated thinking-end token ids (default: the tokenizer's </think>)")
+    g.add_argument("--loop-max-rows", type=int, default=None,
+                    help="loop scratch rows per forward (default 1024; the looped prefill chunks to it)")
     ap.add_argument("--temperature", type=float, default=None,
                     help="default when request has none, both modes (model card: thinking 1.0, non-thinking 0.7)")
     ap.add_argument("--top-p", type=float, default=None, help="default when request has none, both modes (model card: thinking 0.95, non-thinking 0.80)")
@@ -5429,6 +5455,13 @@ def parse_args(argv=None):
         import assets  # 27B INT8 checkpoints keep their own head unless QE_INT8_MTP_FT=1 (Flash-Next's D2 has INT8 groups too: unchanged)
         if args.profile.is_flash or assets.use_mtp_ft(args.model):
             os.environ["QE_MTP_FILE"] = ft
+    if args.loop_adapter:  # [loop] the engine reads these at qe_create (a bad file or a dim mismatch refuses the start)
+        os.environ["QE_LOOP_ADAPTER"] = os.path.abspath(args.loop_adapter)
+        for var, val in (("QE_LOOP_PASSES", args.loop_passes), ("QE_LOOP_CD_OMEGA", args.loop_cd_omega),
+                         ("QE_LOOP_CD_THINKING", args.loop_cd_thinking), ("QE_LOOP_CD_THINK_IDS", args.loop_cd_think_ids),
+                         ("QE_LOOP_MAX_ROWS", args.loop_max_rows)):
+            if val is not None and val != "":
+                os.environ[var] = str(val)
     if args.disk_cache:  # (also the directory of the start-up cache, comm_cache.h: on Flash-Next too)
         os.environ["QE_DISK_CACHE"] = args.disk_cache
         os.environ["QE_DISK_CACHE_GB"] = str(args.disk_cache_gb)
