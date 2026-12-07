@@ -1,7 +1,8 @@
 # only what the image needs: CMakeLists.txt, src/, server/, vectors/, tools/flash_kl_ref.py, requirements.txt, LICENSE, VERSION, data/dsv4/,
-# tools/glm/draft_vocab_49k.i32, tools/glm/expert_prior_gen.f32
+# tools/glm/draft_vocab_49k.i32, tools/glm/expert_prior_gen.f32, docker/qengine-entrypoint
 *
 !CMakeLists.txt
+!docker/qengine-entrypoint
 !src/
 !server/
 !vectors/
