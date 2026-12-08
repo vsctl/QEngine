@@ -18,5 +18,6 @@
 !tests/loop_kernels_bench.cu
 !tests/loop_kernels_parity.cu
 !tests/loop_qsa_uva_bench.cu
+!tests/loop_lora_decomp_bench.cu
 **/__pycache__
 **/*.pyc

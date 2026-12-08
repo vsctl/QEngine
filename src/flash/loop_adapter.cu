@@ -82,6 +82,21 @@ __global__ void k_proj_b_add(const float* __restrict__ tmp, const float* __restr
     y[static_cast<size_t>(t) * out_dim + o] += acc;
 }
 
+// [loop round 3b] k_proj_b_add on the load-time transposed B (bt[r * out + o] = b[o * rank + r]) with the
+// rank loop unrolled 8. BITWISE identical to k_proj_b_add: same values, same ascending-r accumulation, same
+// fma shape — only the operand address changes, so the warp's 32 lanes read 32 consecutive floats (one
+// coalesced 128 B transaction) instead of 32 rows at stride rank * 4 (32 separate sectors per load), and
+// the unroll batches eight independent loads ahead of the dependent fma chain. Same 1 MB of weights.
+__global__ void k_proj_b_add_btu(const float* __restrict__ tmp, const float* __restrict__ bt, float* __restrict__ y, int out_dim, int rank) {
+    const int o = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (o >= out_dim) return;
+    const float* tr = tmp + static_cast<size_t>(t) * rank;
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int r = 0; r < rank; ++r) acc += tr[r] * bt[static_cast<size_t>(r) * out_dim + o];
+    y[static_cast<size_t>(t) * out_dim + o] += acc;
+}
+
 // h[t, j] += g[j] * sum_r tmp[t, r] * B[j, r]     grid (ceil(hd / 256), N)
 __global__ void k_mix_add(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g, float* __restrict__ h, int hd, int rank) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
@@ -355,10 +370,17 @@ bool LoopAdapter::load(const LoopAdapterFile& f, int max_tokens, int device, std
     auto upload = [&](const LoopLora& s, Lora& d) -> bool {
         d.a = up(s.a, err);
         d.b = up(s.b, err);
+        // bt[r * out + o] = b[o * rank + r]: the same weights transposed, so the fused chain's phase 2
+        // (k_proj_b_add_btu) reads them warp-coalesced instead of 32 rows at stride rank * 4 bytes.
+        // Bitwise-neutral: identical values, identical ascending-r accumulation order. +1 MB per pair.
+        std::vector<float> bt(static_cast<size_t>(s.rank) * s.out);
+        for (int r = 0; r < s.rank; r++)
+            for (int o = 0; o < s.out; o++) bt[static_cast<size_t>(r) * s.out + o] = s.b[static_cast<size_t>(o) * s.rank + r];
+        d.bt = up(bt, err);
         d.in = s.in;
         d.out = s.out;
         d.rank = s.rank;
-        return d.a && d.b;
+        return d.a && d.b && d.bt;
     };
     core_.resize(f.core.size());
     for (size_t i = 0; i < f.core.size(); ++i)
@@ -455,7 +477,9 @@ void LoopAdapter::lora_fused_bf(int kind, int pass, int il, const __nv_bfloat16*
     else if (pass == 0 && il >= core_end_ && il < core_end_ + coda_n_) { l = &coda_[static_cast<size_t>(il - core_end_) * 2 + kind]; coda = true; cd = cd_[il - core_end_]; }
     if (!l || !l->a) return;
     k_proja_bf16<<<dim3(l->rank, N), kTG, 0, s>>>(x, l->a, d_tmp_, d_flag_, cd, coda ? 1 : 0, l->in, l->rank);
-    k_proj_b_add<<<dim3((l->out + 255) / 256, N), 256, 0, s>>>(d_tmp_, l->b, y, l->out, l->rank);
+    // [round 3b] phase 2 on the transposed B + unrolled rank loop — bitwise identical to k_proj_b_add,
+    // coalesced loads (see the kernel comment). d_tmp_ is unchanged.
+    k_proj_b_add_btu<<<dim3((l->out + 255) / 256, N), 256, 0, s>>>(d_tmp_, l->bt, y, l->out, l->rank);
 }
 
 // [loop Phase 2 round 3] the LoRA pair in one launch (k_lora_pair): bitwise-identical to lora_fused_bf's chain,

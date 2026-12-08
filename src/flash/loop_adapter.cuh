@@ -65,7 +65,10 @@ public:
 
 private:
     struct Mix { float *norm1 = nullptr, *a = nullptr, *b = nullptr, *gate = nullptr; };
-    struct Lora { float *a = nullptr, *b = nullptr; int in = 0, out = 0, rank = 0; };
+    // bt is b transposed to [rank, out] at load: same 1 MB of weights, laid out so phase 2's rank loop
+    // reads warp-coalesced (lane o reads bt[r * out + o]) instead of 32 rows at stride rank*4 bytes.
+    // Bitwise-neutral: identical values, identical ascending-r accumulation order.
+    struct Lora { float *a = nullptr, *b = nullptr, *bt = nullptr; int in = 0, out = 0, rank = 0; };
 
     std::vector<void*> allocs_;
     std::vector<Mix> mix_;    // [core layer]
