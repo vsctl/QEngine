@@ -200,13 +200,21 @@ __global__ void k_hc_mix(const float* __restrict__ g, const bf16* __restrict__ h
     }
 }
 // R[t][i][d] += inj[t][i] * y[t][d]; y is zeroed after use (the next all-reduce adds into it)
-__global__ void k_hc_write(float* __restrict__ R, const float* __restrict__ inj, float* __restrict__ y) { QE_IDLE_PROBE_SITE;
+// [loop Phase 1] snap (nullable): the updated R row is also written to snap[t*RW + i*H + d] in the same pass —
+// the loop branch's anchor / m_prev snapshot rides this launch instead of a separate D2D memcpyAsync
+// (same values, one launch fewer; LOOPED_PERF_PLAN Track A item 3).
+__global__ void k_hc_write(float* __restrict__ R, const float* __restrict__ inj, float* __restrict__ y,
+                           float* __restrict__ snap) { QE_IDLE_PROBE_SITE;
     const int t = blockIdx.x;
     for (int d = threadIdx.x; d < H; d += blockDim.x) {
         const float v = y[(size_t)t * H + d];
         y[(size_t)t * H + d] = 0.f;
 #pragma unroll
-        for (int i = 0; i < HC; i++) R[(size_t)t * RW + i * H + d] += inj[t * HC + i] * v;
+        for (int i = 0; i < HC; i++) {
+            float& r = R[(size_t)t * RW + i * H + d];
+            r += inj[t * HC + i] * v;
+            if (snap != nullptr) snap[(size_t)t * RW + i * H + d] = r;
+        }
     }
 }
 

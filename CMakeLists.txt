@@ -146,6 +146,18 @@ foreach(t flash_run_q35 qflash_q35)
   endif()
 endforeach()
 
+# [loop-probe] Phase 0a microbenchmark + Phase 1 parity harness: the looped adapter's device kernels, standalone
+# (they link loop_adapter + safetensors, not the engine). Both need a FREE GPU to run (the adapter is ~294 MiB +
+# scratch + a CUDA context), so they are built but not added to ctest. Built only where the sources + tests/ exist
+# (the Docker build stage has no tests/; the runtime image copies the binaries — see Dockerfile).
+foreach(t loop_kernels_bench loop_kernels_parity)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cu)
+    add_executable(${t} tests/${t}.cu src/flash/loop_adapter.cpp src/flash/loop_adapter.cu src/safetensors.cpp)
+    target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+    target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
+  endif()
+endforeach()
+
 # CPU unit tests of the comm rules and the exchange flag protocol (no GPU): ctest
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit loop_adapter_unit loop_state_unit)

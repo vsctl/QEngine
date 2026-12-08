@@ -3030,6 +3030,13 @@ void Worker::alloc_state() {
         const long long none = INT64_MAX;
         CUDA_CHECK(cudaMemcpy(loop_close_cur_, &none, 8, cudaMemcpyHostToDevice));
     }
+    loop_probe_init();  // [loop-probe] QE_LOOP_PROBE: the Phase 0b probe buffers (no-op when the probe is off)
+    // [loop Phase 1] QE_LOOP_FUSED: the fused loop kernels (one launch per chain) behind the parity gate — off by
+    // default until tests/loop_kernels_parity passes on the real adapter file (fp32-close, not bit-identical).
+    loop_fused_ = env_int("QE_LOOP_FUSED", 0) && loop_.passes() >= 2;
+    if (loop_fused_)
+        fprintf(stderr, "[loop] QE_LOOP_FUSED on: fused mixer / LoRA kernels + flush_y snapshot fusion "
+                "(parity gate: tests/loop_kernels_parity — fp32-close, not bit-identical to the verbatim chain).\n");
     stepc_ = (unsigned*)dalloc(4);
     if (p_.pp()) {  // pipeline stage: the decode rows' hand-off staging (prefill rows go straight into the batch R)
         pp_din_ = (float*)dalloc((size_t)MAXM * RW * 4);   // (batched steps: up to MAXM rows of a sequence group)
@@ -5998,11 +6005,17 @@ void Worker::steer_flush(int m) {
 }
 
 // ---------------------------------------------------------------- forward pieces
-void Worker::flush_y(int m) {  // apply a pending residual update (R_i += inj_i * y) explicitly
+// [loop Phase 1] snap (nullable): the loop branch's anchor / m_prev snapshot — the updated R row is written by
+// k_hc_write in the same pass (one launch fewer than a separate D2D memcpyAsync; same values). When the update
+// already landed (steering applied it, ypend_ false), the snapshot is a plain D2D copy of R_.
+void Worker::flush_y(int m, float* snap) {  // apply a pending residual update (R_i += inj_i * y) explicitly
     steer_flush(m);  // a pending layer-output steering first (it applies the update of its rows itself)
     CHECK(!fz_pend_, "flush_y with a fused all-reduce pending (y is not formed)");
-    if (!ypend_) return;
-    k_hc_write<<<m, 512, 0, st_>>>(R_, inj_, y_);
+    if (!ypend_) {
+        if (snap != nullptr) CUDA_CHECK(cudaMemcpyAsync(snap, R_, (size_t)m * RW * 4, cudaMemcpyDeviceToDevice, st_));
+        return;
+    }
+    k_hc_write<<<m, 512, 0, st_>>>(R_, inj_, y_, snap);
     KCHK("k_hc_write");
     ypend_ = false;
 }
@@ -7608,7 +7621,10 @@ void Worker::trunk(int m, const int* toks) {
             }
         }
         nfs(part_, (size_t)m * H, 0, 5);
-        if (loop_run) loop_.lora_add_bf(0, pass, li, x_, part_, m, st_);  // [loop 2c] attn LoRA on the token mixer's output (x_ is bf16: upcast, exact)
+        if (loop_run) {  // [loop 2c] attn LoRA on the token mixer's output (x_ is bf16: upcast, exact); [loop Phase 1] fused behind QE_LOOP_FUSED
+            if (loop_fused_) loop_.lora_fused_bf(0, pass, li, x_, part_, m, st_);
+            else loop_.lora_add_bf(0, pass, li, x_, part_, m, st_);
+        }
         next_hc_ = &L.hcm;
         hc_write(m);
         if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 6); }
@@ -7621,7 +7637,11 @@ void Worker::trunk(int m, const int* toks) {
         fz_mod_ = li + 1 < p_.l1 && li + 1 != PLE_LAYER;
         moe(L, m);
         nfs(part_, (size_t)m * H, 0, 9);
-        if (loop_run) loop_.lora_add_bf(1, pass, li, x_, part_, m, st_);  // [loop 2c] mlp LoRA on the MoE block's output (x_ is bf16: upcast, exact)
+        if (loop_probe_ && loop_run && loop_.is_core(li)) loop_probe_capture(li, pass, m);  // [loop-probe] router top-8 + margin + MoE divergence (before the mlp LoRA touches part_)
+        if (loop_run) {  // [loop 2c] mlp LoRA on the MoE block's output (x_ is bf16: upcast, exact); [loop Phase 1] fused behind QE_LOOP_FUSED
+            if (loop_fused_) loop_.lora_fused_bf(1, pass, li, x_, part_, m, st_);
+            else loop_.lora_add_bf(1, pass, li, x_, part_, m, st_);
+        }
         next_hc_ = li + 1 < p_.l1 ? &L_[li + 1].hca : p_.last() ? &mixer_ : nullptr;
         hc_write(m);
         if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 10); }
@@ -7649,23 +7669,26 @@ void Worker::trunk(int m, const int* toks) {
         for (int li = p_.l0; li < ce; li++) {  // pass 0: the prelude + the core, stock
             run_layer(li, 0);
             if (li == cs - 1) {
-                flush_y(m);  // R_ holds the residual entering the core (the anchor)
-                CUDA_CHECK(cudaMemcpyAsync(loop_anchor_, R_, hb, cudaMemcpyDeviceToDevice, st_));
+                flush_y(m, loop_fused_ ? loop_anchor_ : nullptr);  // R_ holds the residual entering the core (the anchor); [loop Phase 1] fused: the snapshot rides k_hc_write
+                if (!loop_fused_) CUDA_CHECK(cudaMemcpyAsync(loop_anchor_, R_, hb, cudaMemcpyDeviceToDevice, st_));
             }
         }
-        flush_y(m);
-        CUDA_CHECK(cudaMemcpyAsync(loop_mprev_, R_, hb, cudaMemcpyDeviceToDevice, st_));  // m_prev: the residual after the core
+        flush_y(m, loop_fused_ ? loop_mprev_ : nullptr);
+        if (!loop_fused_) CUDA_CHECK(cudaMemcpyAsync(loop_mprev_, R_, hb, cudaMemcpyDeviceToDevice, st_));  // m_prev: the residual after the core
         for (int p = 1; p < loop_pass_; p++) {  // the extra passes: h = anchor, the core layers with mixer + LoRA
             CUDA_CHECK(cudaMemcpyAsync(R_, loop_anchor_, hb, cudaMemcpyDeviceToDevice, st_));
             for (int li = cs; li < ce; li++) {
-                flush_y(m);  // the previous core layer's injection lands: R_ is the complete residual the mixer reads
-                loop_.mixer(li, R_, loop_mprev_, m, st_);
+                flush_y(m, loop_fused_ ? loop_mprev_ : nullptr);  // the previous core layer's injection lands: R_ is the complete residual the mixer reads
+                float* dprobe = lp_delta_ ? lp_delta_ + ((size_t)(p - 1) * lp_core_ + (li - loop_.core_start())) * MAXM : nullptr;  // [loop-probe] δ-norm ‖m_prev − h‖
+                if (loop_fused_) loop_.mixer_fused(li, R_, loop_mprev_, m, st_, dprobe);
+                else loop_.mixer(li, R_, loop_mprev_, m, st_, dprobe);
                 run_layer(li, p);
             }
-            flush_y(m);
-            CUDA_CHECK(cudaMemcpyAsync(loop_mprev_, R_, hb, cudaMemcpyDeviceToDevice, st_));  // m_prev = h after the pass
+            flush_y(m, loop_fused_ ? loop_mprev_ : nullptr);
+            if (!loop_fused_) CUDA_CHECK(cudaMemcpyAsync(loop_mprev_, R_, hb, cudaMemcpyDeviceToDevice, st_));  // m_prev = h after the pass
         }
         for (int li = ce; li < p_.l1; li++) run_layer(li, 0);  // the coda, once (cd_omega-gated LoRA, pass 0)
+        if (loop_probe_) loop_probe_dump(m);  // [loop-probe] this forward's δ / routing / divergence → JSONL record
     } else {
         for (int li = p_.l0; li < p_.l1; li++) run_layer(li, 0);
     }
@@ -7895,6 +7918,134 @@ void Worker::set_loop_close(int slot, long long close) {
     if (slot == cur_slot_ && loop_close_cur_)
         CUDA_CHECK(cudaMemcpyAsync(loop_close_cur_, &close, 8, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
+}
+
+// ---- [loop-probe] Phase 0b instrumentation (QE_LOOP_PROBE). See flash.h's member block + LOOPED_MATH.md §3/§7.
+// The probe turns the looped forward into a measurement: per core layer per pass it captures the δ-norm (‖m_prev − h‖,
+// written by k_dual_norm's probe output), the router top-8 set + the z8−z9 margin, and the MoE divergence (‖y_B − y_A‖,
+// ‖y_A‖, ‖y_B‖). One forward's worth lands in the device buffers; loop_probe_dump copies it to the host and appends a
+// JSONL record. Eager only: the launch script sets FLASH_GRAPH=0 when QE_LOOP_PROBE is on (the dump's host sync cannot
+// ride a captured graph); loop_probe_dump also skips if it ever finds the stream capturing.
+
+void Worker::loop_probe_init() {
+    if (!env_int("QE_LOOP_PROBE", 0)) return;
+    if (loop_.passes() < 2) return;  // no adapter loaded: nothing to probe
+    const int T = loop_.passes();
+    const int core = loop_.core_end() - loop_.core_start();
+    lp_core_ = core;
+    // optional buffers: dalloc_try (nullptr on OOM) so a tight card disables the probe instead of aborting the load
+    float* delta  = (float*)dalloc_try((size_t)(T - 1) * core * MAXM * 4);
+    int* router   = (int*)dalloc_try((size_t)T * core * MAXM * TOPK * 4);
+    float* margin = (float*)dalloc_try((size_t)T * core * MAXM * 4);
+    float* div    = (float*)dalloc_try((size_t)(T - 1) * core * MAXM * 4);
+    float* ynA    = (float*)dalloc_try((size_t)(T - 1) * core * MAXM * 4);
+    float* ynB    = (float*)dalloc_try((size_t)(T - 1) * core * MAXM * 4);
+    float* yA     = (float*)dalloc_try((size_t)core * MAXM * H * 4);
+    if (!delta || !router || !margin || !div || !ynA || !ynB || !yA) {
+        fprintf(stderr, "[loop-probe] QE_LOOP_PROBE set but the probe buffers did not allocate (T=%d core=%d): "
+                "probe disabled\n", T, core);
+        lp_core_ = 0;
+        return;
+    }
+    lp_delta_ = delta; lp_router_ = router; lp_margin_ = margin;
+    lp_div_ = div; lp_ynA_ = ynA; lp_ynB_ = ynB; lp_yA_ = yA;
+    loop_probe_ = true;
+    fprintf(stderr, "[loop-probe] QE_LOOP_PROBE on: T=%d core=[%d,%d) (%d layers) — δ-norm / router top-8 + margin / "
+            "MoE divergence per core layer per pass, JSONL per forward. Eager only (FLASH_GRAPH=0).\n",
+            T, loop_.core_start(), loop_.core_end(), core);
+}
+
+// One core layer's capture, right after moe() and before the mlp LoRA touches part_: the router top-8 (gsel_) + the
+// z8−z9 margin (k_probe_margin over rlog_), and the MoE divergence. Pass 0 stores y_A = part_ (for the extra pass's
+// ‖y_B − y_A‖); an extra pass runs k_probe_div(part_, y_A) → ‖D‖, ‖y_A‖, ‖y_B‖. All on st_, ordered before the dump.
+void Worker::loop_probe_capture(int li, int pass, int m) {
+    if (!loop_probe_ || m <= 0 || m > MAXM) return;
+    const int core = lp_core_;
+    const int cs = loop_.core_start();
+    const int cl = li - cs;  // core-local layer index [0, core)
+    if (cl < 0 || cl >= core) return;
+    // router top-8 (gsel_ [m][TOPK]) + margin (k_probe_margin over rlog_ [m][RROWS])
+    int* rt = lp_router_ + ((size_t)pass * core + cl) * MAXM * TOPK;
+    CUDA_CHECK(cudaMemcpyAsync(rt, gsel_, (size_t)m * TOPK * 4, cudaMemcpyDeviceToDevice, st_));
+    float* mg = lp_margin_ + ((size_t)pass * core + cl) * MAXM;
+    k_probe_margin<<<m, NE, NE * (int)sizeof(float), st_>>>(rlog_, mg, m, RROWS, NE);
+    // MoE divergence: pass 0 stores y_A; an extra pass compares part_ (y_B) against it
+    if (pass == 0) {
+        CUDA_CHECK(cudaMemcpyAsync(lp_yA_ + (size_t)cl * MAXM * H, part_, (size_t)m * H * 4, cudaMemcpyDeviceToDevice, st_));
+    } else if (pass < loop_.passes()) {
+        const float* yA = lp_yA_ + (size_t)cl * MAXM * H;
+        float* dv = lp_div_ + ((size_t)(pass - 1) * core + cl) * MAXM;
+        float* na = lp_ynA_ + ((size_t)(pass - 1) * core + cl) * MAXM;
+        float* nb = lp_ynB_ + ((size_t)(pass - 1) * core + cl) * MAXM;
+        k_probe_div<<<m, 256, 0, st_>>>(part_, yA, dv, na, nb, m, H);
+    }
+}
+
+// One forward's measurements → host + a JSONL record appended to the dump file (QE_LOOP_PROBE_DUMP; stderr when unset).
+// Per core layer per extra pass: δ-norm mean/max, divergence mean + mean ‖D‖/‖y_A‖, routing overlap (pass 0 vs this
+// pass, |top-8 sets ∩| / TOPK), and the z8−z9 margin of both passes. These are the decision-table inputs
+// (LOOPED_MATH.md §7): δ small → M1; divergence small → M1; overlap high + margin → M2; else full re-execution / M3.
+void Worker::loop_probe_dump(int m) {
+    if (!loop_probe_ || m <= 0 || m > MAXM) return;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(st_, &cs));
+    if (cs != cudaStreamCaptureStatusNone) return;  // never dump inside a captured graph (the probe run is eager)
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    const int T = loop_.passes(), core = lp_core_;
+    const size_t nb_delta = (size_t)(T - 1) * core * MAXM;
+    const size_t nb_router = (size_t)T * core * MAXM * TOPK;
+    std::vector<float> delta(nb_delta), margin((size_t)T * core * MAXM);
+    std::vector<int> router(nb_router);
+    std::vector<float> div(nb_delta), ynA(nb_delta), ynB(nb_delta);
+    CUDA_CHECK(cudaMemcpy(delta.data(), lp_delta_, nb_delta * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(router.data(), lp_router_, nb_router * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(margin.data(), lp_margin_, (size_t)T * core * MAXM * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(div.data(), lp_div_, nb_delta * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(ynA.data(), lp_ynA_, nb_delta * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(ynB.data(), lp_ynB_, nb_delta * 4, cudaMemcpyDeviceToHost));
+    if (!lp_file_) {
+        const char* path = env_str("QE_LOOP_PROBE_DUMP");
+        lp_file_ = (path && *path) ? fopen(path, "a") : stderr;
+        if (!lp_file_) { fprintf(stderr, "[loop-probe] cannot open %s\n", path ? path : "(stderr)"); return; }
+    }
+    const int cs0 = loop_.core_start();
+    auto rowmean = [](const float* p, int n) { double s = 0; for (int i = 0; i < n; i++) s += p[i]; return n ? s / n : 0.0; };
+    auto rowmax = [](const float* p, int n) { float mx = 0; for (int i = 0; i < n; i++) if (p[i] > mx) mx = p[i]; return (double)mx; };
+    // routing overlap of pass 0 against pass p, per (layer, row): |top-8 sets ∩| / TOPK
+    auto overlap = [&](int pass, int cl) {
+        double tot = 0;
+        const int* a = router.data() + ((size_t)0 * core + cl) * MAXM * TOPK;
+        const int* b = router.data() + ((size_t)pass * core + cl) * MAXM * TOPK;
+        for (int r = 0; r < m; r++) {
+            int inter = 0;
+            for (int i = 0; i < TOPK; i++)
+                for (int j = 0; j < TOPK; j++)
+                    if (a[r * TOPK + i] == b[r * TOPK + j]) { inter++; break; }
+            tot += (double)inter / TOPK;
+        }
+        return m ? tot / m : 0.0;
+    };
+    fprintf(lp_file_, "{\"step\":%d,\"m\":%d,\"T\":%d,\"layers\":[", lp_step_, m, T);
+    for (int cl = 0; cl < core; cl++) {
+        fprintf(lp_file_, "%s{\"layer\":%d", cl ? "," : "", cs0 + cl);
+        for (int p = 1; p < T; p++) {  // extra pass p (delta/div indexed p-1)
+            const float* dl = delta.data() + ((size_t)(p - 1) * core + cl) * MAXM;
+            const float* dv = div.data() + ((size_t)(p - 1) * core + cl) * MAXM;
+            const float* na = ynA.data() + ((size_t)(p - 1) * core + cl) * MAXM;
+            const double dmn = rowmean(dl, m), dmx = rowmax(dl, m);
+            const double dvm = rowmean(dv, m);
+            const double rel = (rowmean(na, m) > 1e-9) ? dvm / rowmean(na, m) : 0.0;
+            fprintf(lp_file_, ",\"p%d\":{\"delta_mean\":%.6g,\"delta_max\":%.6g,\"div_mean\":%.6g,\"div_rel\":%.6g,"
+                    "\"overlap\":%.6g,\"margin0\":%.6g,\"marginp\":%.6g}",
+                    p, dmn, dmx, dvm, rel, overlap(p, cl),
+                    rowmean(margin.data() + ((size_t)0 * core + cl) * MAXM, m),
+                    rowmean(margin.data() + ((size_t)p * core + cl) * MAXM, m));
+        }
+        fprintf(lp_file_, "}");
+    }
+    fprintf(lp_file_, "]}\n");
+    fflush(lp_file_);
+    lp_step_++;
 }
 
 void Worker::head_sample_b(int m, int* dst, const int* rs, const int* ext) {  // as head_sample, every row with its slot's parameters (greedy rows: argmax)
@@ -9427,12 +9578,12 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             static const bool fused = env_int("FLASH_ARHC", 1);  // residual update in the AR tail
             static const int ovb = env_int("QE_AR_OV_BLOCKS", 8);  // fused tail: 8 (sweep 4 / 8 / 12 / 16)
             if (p_.ngpu == 1) {  // 1-rank pipeline stage: the update straight from the partial (k_hc_write clears it)
-                k_hc_write<<<mc, 512, 0, cst_>>>(Rb + (size_t)off * RW, injb + (size_t)off * HC, partb + (size_t)off * H);
+                k_hc_write<<<mc, 512, 0, cst_>>>(Rb + (size_t)off * RW, injb + (size_t)off * HC, partb + (size_t)off * H, nullptr);
             } else if (!(fused && allreduce_add_hc(Rb + (size_t)off * RW, injb + (size_t)off * HC, partb + (size_t)off * H, mc, H, comm_,
                                             p_.rank, ctr_, cst_, fast ? 64 : ovb))) {
                 allreduce_add(yb + (size_t)off * H, partb + (size_t)off * H, mc, H, comm_, p_.rank, ctr_, cst_, nullptr, 0.f,
                               nullptr, -1, !fast);
-                k_hc_write<<<mc, 512, 0, cst_>>>(Rb + (size_t)off * RW, injb + (size_t)off * HC, yb + (size_t)off * H);
+                k_hc_write<<<mc, 512, 0, cst_>>>(Rb + (size_t)off * RW, injb + (size_t)off * HC, yb + (size_t)off * H, nullptr);
             }
             steer(sli, mc, nullptr, cst_, Rb + (size_t)off * RW, nullptr, nullptr);  // layer output of the chunk's rows
             CUDA_CHECK(cudaEventRecord(evd_[c], cst_));
@@ -9718,7 +9869,7 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
         Layer& L = L_[li];
         cp_wait(li);  // [q4cp] the previous batch's state / K / V of this layer (the other card)
         if (li == PLE_LAYER) {  // the PLE gate reads and writes R: the update first
-            if (pend) k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb);
+            if (pend) k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb, nullptr);
             pend = false;
             for (int c = 0; c < nch; c++) {
                 chunk(c);
@@ -9747,7 +9898,7 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
         }
         pend = true;
     }
-    if (pend) k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb);
+    if (pend) k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb, nullptr);
     KCHK("pf1 trunk");
     ypend_ = false;
     if (!mtpb_) cp_snap(LAYERS);  // [q35-d3-ckpt] no MTP block in this batch: its key tail as it is
@@ -9788,7 +9939,7 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
         hc_read(mtp_.hca, mc, true);
         if (kvo) { qsa_kv(mtp_, mc); continue; }
         qsa(mtp_, -1, 0, mc);
-        k_hc_write<<<mc, 512, 0, st_>>>(Rc, inj_, part_);
+        k_hc_write<<<mc, 512, 0, st_>>>(Rc, inj_, part_, nullptr);
     }
     whole();
     if (!one) cp_snap(LAYERS);  // [q35-d3-ckpt] (before the push: the peer's next one overwrites the key tail)
@@ -9817,7 +9968,7 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
     }
     hc_read(mtp_.hcm, n, true);
     moe(mtp_, n);
-    k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb);
+    k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb, nullptr);
     ypend_ = false;
     k_copy_row<<<RW / 512, 512, 0, st_>>>(Rmin_, Rb, nullptr, n - 1);
     R_ = Rb + (size_t)(n - 1) * RW;

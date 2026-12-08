@@ -35,6 +35,10 @@ ENV CCACHE_DIR=/root/.ccache CCACHE_MAXSIZE=12G CCACHE_BASEDIR=/src CCACHE_NOHAS
 WORKDIR /src
 COPY CMakeLists.txt ./
 COPY src ./src
+# [loop-probe] the Phase 0a bench + Phase 1 parity harness (the looped adapter's kernel measurement tools). They
+# link loop_adapter + safetensors only; copied here so the build stage produces them (the rest of tests/ stays out —
+# the CPU unit tests are not part of the image). Run after a restart with the GPU free; see tests/*.cu headers.
+COPY tests/loop_kernels_bench.cu tests/loop_kernels_parity.cu ./tests/
 # same flags as CMakeLists (Release) plus the GPU list above; g++-15 is not in Ubuntu 24.04, so the distro
 # GCC 13 (supported by nvcc 13.1) is used. Keyed on the sources and CUDA_ARCHS only: a commit bump alone
 # leaves this layer cached. The ccache mount makes re-edits incremental across builds instead of
@@ -156,6 +160,10 @@ COPY --from=build /src/build/libqflash.so ./build/libqflash.so
 COPY --from=build /src/build/libqflash_q35.so ./build/libqflash_q35.so
 # next-token KL against the BF16 reference set (`docker run ... qengine kl --ref /ref --work /work`, README "Quality")
 COPY --from=build /src/build/flash_run ./build/flash_run
+# [loop-probe] the Phase 0a bench + Phase 1 parity harness (run with the GPU free after a restart; the adapter file
+# comes from the /models mount). Built from the tests/*.cu copied into the build stage above.
+COPY --from=build /src/build/loop_kernels_bench ./build/loop_kernels_bench
+COPY --from=build /src/build/loop_kernels_parity ./build/loop_kernels_parity
 COPY tools/flash_kl_ref.py ./tools/flash_kl_ref.py
 COPY LICENSE ./
 # the release version and the engine's build hash, shown in /api/stats (qetop, web dashboard) and the start-up log

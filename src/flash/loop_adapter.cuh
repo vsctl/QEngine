@@ -38,8 +38,10 @@ public:
     void flags(const int* toks, const int* pos0d, long long* close, const int* think, int nthink, int m, cudaStream_t s);
     float* flags_dev() const { return d_flag_; }
     // h [N, hd] += sigmoid(gate) * up(silu(down(rms(m_prev - h) * (1 + norm)))) of core layer il
-    // (norm/gate arrive pre-folded: norm1 = norm + 1, gate = sigmoid(gate_raw))
-    void mixer(int il, float* h, const float* mprev, int N, cudaStream_t s);
+    // (norm/gate arrive pre-folded: norm1 = norm + 1, gate = sigmoid(gate_raw)).
+    // probe [N] (optional, [loop-probe]): when non-null, k_dual_norm writes ‖m_prev − h‖ (the δ-norm,
+    // the M1-viability measurement) of each row into probe[row]; the caller indexes it by (pass, layer).
+    void mixer(int il, float* h, const float* mprev, int N, cudaStream_t s, float* probe = nullptr);
     // y [N, D] += B(A x) of the (pass, il, kind) LoRA when there is one (B arrives pre-scaled by
     // 0.25); kind 0 = attn (token mixer), 1 = mlp (MoE block). The coda's delta carries
     // cd_omega[il - core_end] on the tokens from the first </think> on.
@@ -48,6 +50,11 @@ public:
     // fp32): the upcast to the d_xf_ scratch is exact — bf16 is a lossless subset of fp32 — so the math is
     // the ported one. x is [N, D]; the LoRA's in dim is validated against D at parse.
     void lora_add_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s);
+    // [loop Phase 1] the fused replacements (LOOPED_PERF_PLAN Track A): one launch per chain instead of 3-4, the
+    // intermediates in shared memory. Same math, fp32-close to the verbatim chain (parity: tests/loop_kernels_parity).
+    // The engine wires these in behind QE_LOOP_FUSED once parity passes; the parity / bench harnesses call them directly.
+    void mixer_fused(int il, float* h, const float* mprev, int N, cudaStream_t s, float* probe = nullptr);
+    void lora_fused_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s);
     // The coda LoRA strength of every layer: -1 restores the file's per-layer meta.cd_omega, a value
     // replaces all of them (the request's loop_cd_omega). Host-side; the graphs key on it (the value
     // reaches k_scale_flag as a kernel argument).
@@ -69,5 +76,20 @@ private:
     std::string summary_;
     float* up(const std::vector<float>& v, std::string& err);
 };
+
+// ---- [loop-probe] Phase 0b instrumentation kernels (QE_LOOP_PROBE; eager only, FLASH_GRAPH=0). Probe-only:
+// correctness over speed, so they are deliberately simple. They read the router / MoE buffers of one core layer's
+// moe() call and write per-row measurements into the Worker's probe buffers (indexed by pass / core layer / row).
+
+// Per-row router margin z8 − z9: the 8th-vs-9th expert logit gap (M2's routing-stability lemma hinge). One block per
+// row, NE threads; 9 rounds of block-wide argmax (ties: lower index, as k_topk_rows) extract the top-9 logits.
+// rlog is the router logit row [m][RROWS] (expert logits at columns 0..NE-1); margin [m].
+__global__ void k_probe_margin(const float* __restrict__ rlog, float* __restrict__ margin, int m, int RROWS, int NE);
+
+// Per-row MoE divergence of the extra pass against pass 0: ‖y_B − y_A‖ (L2), ‖y_A‖, ‖y_B‖. y_B is this pass's
+// ExpertMix output (part_, before the mlp LoRA), y_A is pass 0's ExpertMix output for the same core layer. One block
+// per row; y_A / y_B are [m][H]; div / nA / nB are [m]. (M1 error / M3 need.)
+__global__ void k_probe_div(const float* __restrict__ yB, const float* __restrict__ yA, float* __restrict__ div,
+                            float* __restrict__ nA, float* __restrict__ nB, int m, int H);
 
 }  // namespace flash

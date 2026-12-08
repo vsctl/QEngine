@@ -631,6 +631,14 @@ public:
     // phase-3 items). The batched trunks carry no loop branch: looped slots step alone and prefill in single chunks,
     // the FE's refusal (qe_step_batch / qe_prefill_more_slot).
     bool looped() const { return loop_.passes() >= 2 && loop_pass_ >= 2; }
+    // [loop-probe] Phase 0b instrumentation (QE_LOOP_PROBE). loop_probe_init allocates the probe buffers (alloc_state,
+    // after the adapter is loaded); loop_probe_dump copies one forward's measurements to the host and appends a JSONL
+    // record (the decision-table inputs: δ-norm, routing overlap, divergence, router margin — LOOPED_MATH.md §3/§7).
+    // Both are no-ops when the probe is off. The capture itself rides the looped trunk (run_layer + the extra-pass
+    // mixer); the dump runs once per forward, after the coda.
+    void loop_probe_init();
+    void loop_probe_dump(int m);
+    void loop_probe_capture(int li, int pass, int m);  // router top-8 + margin + MoE divergence of one core layer
     // pipeline stages (Plan::pp): where the next call (forward / prefill / prefill_batch / batch_launch) takes the residual
     // rows [m][RW] from (in, ignored on the first stage) and puts its own (out, ignored on the last stage). Each is pinned
     // host memory (host staging: D2H + H2D) or the consumer stage's receive buffer on its card (P2P, pp_rx: one copy); in
@@ -1759,6 +1767,30 @@ private:
     int* loop_think_d_ = nullptr;
     int loop_think_n_ = 1;
     const KvMap* kv_ovr_ = nullptr;
+    // [loop-probe] Phase 0b instrumentation (QE_LOOP_PROBE; eager only — the launch script forces FLASH_GRAPH=0 when
+    // the probe is on, so the per-step host dump rides the rdump_ pattern). The buffers are indexed
+    // [pass][core-layer][row]: pass 0 = the stock pass, pass p >= 1 = the p-th extra pass; core-layer is li -
+    // core_start; row is the verify row. Allocated in alloc_state when QE_LOOP_PROBE is set and the adapter loaded.
+    //   lp_delta  [T-1][core][MAXM]  ‖m_prev − h‖ per extra-pass core layer (k_dual_norm probe; M1 viability)
+    //   lp_router [T][core][MAXM][TOPK] top-8 expert ids per pass / core layer (routing overlap → M2)
+    //   lp_margin [T][core][MAXM]    z8 − z9 router logit margin per pass / core layer (M2 lemma tightness)
+    //   lp_div / lp_ynA / lp_ynB [T-1 or core][MAXM]  ‖y_B − y_A‖, ‖y_A‖, ‖y_B‖ per extra-pass core layer (M1 err / M3)
+    //   lp_yA     [core][MAXM][H]    pass 0's ExpertMix output (part_), stored for the extra pass's divergence
+    bool loop_probe_ = false;
+    // [loop Phase 1] QE_LOOP_FUSED: the fused loop kernels (k_mixer_fused / k_lora_fused + the flush_y snapshot
+    // fusion) instead of the verbatim Strata chains. Default off until tests/loop_kernels_parity passes on the
+    // real adapter file (the fused kernels are fp32-close, not bit-identical — LOOPED_PERF_PLAN Track A).
+    bool loop_fused_ = false;
+    int lp_core_ = 0;        // core_len = core_end - core_start (0: probe not allocated)
+    float* lp_delta_ = nullptr;
+    int* lp_router_ = nullptr;
+    float* lp_margin_ = nullptr;
+    float* lp_div_ = nullptr;
+    float* lp_ynA_ = nullptr;
+    float* lp_ynB_ = nullptr;
+    float* lp_yA_ = nullptr;
+    int lp_step_ = 0;        // decode steps dumped so far (the JSONL record's step index)
+    FILE* lp_file_ = nullptr;  // the dump file (QE_LOOP_PROBE_DUMP; stderr when unset) — opened lazily at the first dump
     std::atomic<unsigned long long> ss_want_{0};  // (set by the driver thread: ss_release)
     unsigned long long ss_taken_ = 0;
     bool ss_on_ = false;
@@ -1894,7 +1926,7 @@ private:  // block unions of the prefill attention row groups (flash_pfq.cuh k_q
     bf16* pfh_ple_ = nullptr;
     void hc_read(const HcW& w, int m, bool inject);
     void hc_write(int m);
-    void flush_y(int m);
+    void flush_y(int m, float* snap = nullptr);  // [loop Phase 1] snap: the updated R row also lands here (the loop's anchor / m_prev snapshot, one launch fewer)
     bool ypend_ = false;
     float *R2_ = nullptr, *Rm2_ = nullptr;  // ping-pong partners of R_ / Rm_ (fused residual update)
     void gdn(Layer& L, int li, int pos, int m);
