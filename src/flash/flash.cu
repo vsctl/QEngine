@@ -7679,7 +7679,13 @@ void Worker::trunk(int m, const int* toks) {
         for (int p = 1; p < loop_pass_; p++) {  // the extra passes: h = anchor, the core layers with mixer + LoRA
             CUDA_CHECK(cudaMemcpyAsync(R_, loop_anchor_, hb, cudaMemcpyDeviceToDevice, st_));
             for (int li = cs; li < ce; li++) {
-                flush_y(m, loop_fused_ ? loop_mprev_ : nullptr);  // the previous core layer's injection lands: R_ is the complete residual the mixer reads
+                // [engine-gate fix 2026-12-08] NO snapshot here — on either path. m_prev stays frozen across the whole
+                // pass (LOOPED_MATH fact 1: snapshot after pass 0's core, re-snapshot only after the pass; the verbatim
+                // path never re-snapshots inside it). Phase 1 re-snapshot loop_mprev_ per core layer on the fused path,
+                // which made m_prev ≡ h inside the pass — the dual-norm compared the residual against itself, and the
+                // engine gate caught it as text divergence from tie-flips ~20 tokens into the reasoning. The kernel
+                // parity harness feeds both mixers the same frozen mprev0, so it cannot see call-site state like this.
+                flush_y(m);  // the previous core layer's injection lands: R_ is the complete residual the mixer reads
                 float* dprobe = lp_delta_ ? lp_delta_ + ((size_t)(p - 1) * lp_core_ + (li - loop_.core_start())) * MAXM : nullptr;  // [loop-probe] δ-norm ‖m_prev − h‖
                 if (loop_fused_) loop_.mixer_fused(li, R_, loop_mprev_, m, st_, dprobe);
                 else loop_.mixer(li, R_, loop_mprev_, m, st_, dprobe);
