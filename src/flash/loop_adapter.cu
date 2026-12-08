@@ -24,7 +24,12 @@ __device__ __forceinline__ float block_sum(float v, float* sm) {
     if (lane == 0) sm[w] = v;
     __syncthreads();
     float t = lane < (blockDim.x >> 5) ? sm[lane] : 0.0f;
-    for (int o = 16; o > 0; o >>= 1) t += __shfl_sync(0xffffffffu, t, o);
+    // [port-bug fix] restored verbatim from Strata's q4_loop.cu @ 209be8e61: the cross-warp phase must reduce with
+    // __shfl_DOWN (lane i accumulates lane i+o), then broadcast lane 0's sum. The port had __shfl_sync(t, o) — an
+    // absolute-lane read every thread adds — which double-counts warps (lane 0 ended with w0+w1+2w2+4w4 instead of
+    // the full sum) and returned per-thread garbage, distorting every k_dual_norm rms and k_proj_a reduction.
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffffu, t, o);
+    t = __shfl_sync(0xffffffffu, t, 0);
     __syncthreads();
     return t;
 }
@@ -153,82 +158,79 @@ __global__ void k_probe_div(const float* __restrict__ yB, const float* __restric
     if (threadIdx.x == 0) { div[t] = sqrtf(sd); nA[t] = sqrtf(sa); nB[t] = sqrtf(sb); }
 }
 
-// ---- [loop Phase 1] fused kernels (LOOPED_PERF_PLAN Track A). The verbatim Strata chains below are the parity
-// target; these replace each chain's launches with one and keep the intermediates (the LoRA's rank-128 tmp, the
-// mixer's hd-wide dn) in shared memory instead of round-tripping the d_tmp_ / d_ns_ scratch. The accumulation order
-// differs from the verbatim block reductions, so the result is fp32-close, not bit-identical — the parity harness
-// (tests/loop_kernels_parity.cu) measures max-abs / relative error against the verbatim chain (gate: fp32 tolerance).
+// ---- [loop Phase 1] fused kernels (LOOPED_PERF_PLAN Track A), round 2. The round-1 fused kernels (one block per
+// row, each thread walking a whole weight row serially) measured 10-15x SLOWER than the verbatim chains in
+// tests/loop_kernels_bench.cu — they traded the verbatim's (rank, N) / (out/256, N) block parallelism for launch
+// count. Round 2 fuses only the elementwise / preprocessing kernels into their GEMV neighbours and keeps the
+// verbatim's grid shapes and accumulation orders, so every fused chain is BITWISE identical to the chain it
+// replaces (the parity harness must report max_abs = 0):
+//   mixer     k_dual_norm + k_proj_a + k_silu + k_mix_add        -> k_norm_proja + k_silu_mix_add   (4 -> 2 launches)
+//   core LoRA     k_bf2f + k_proj_a + k_proj_b_add                -> k_proja_bf16 + k_proj_b_add     (3 -> 2)
+//   coda LoRA     k_bf2f + k_proj_a + k_scale_flag + k_proj_b_add -> k_proja_bf16 + k_proj_b_add     (4 -> 2)
+// The bitwise argument: every fused term is formed with the same IEEE single ops as the verbatim kernels (same
+// stride-256 partials, same block_sum, same fma shapes, exact bf16 upcast, silu / scale formed identically), so
+// the compiler emits the same code for the same expressions.
 
-// Fused LoRA: k_bf2f + k_proj_a + [k_scale_flag] + k_proj_b_add in one launch (the plan's "simplest math, biggest
-// launch reduction"). One block per row, kTG threads. Shared: xf[in] (exact bf16→fp32 upcast) + tmp[rank]. A [rank,
-// in], B [out, rank] stream from L2 (the layer's weights, resident across the layer's rows). y[t, out] +=
-// (coda && flag[t] > 0.5 ? cd : 1) * B @ (A @ xf).
-__global__ void k_lora_fused(const __nv_bfloat16* __restrict__ x, const float* __restrict__ A,
-                             const float* __restrict__ B, float* __restrict__ y,
-                             const float* __restrict__ flag, float cd, int coda,
-                             int in_dim, int out_dim, int rank) {
-    extern __shared__ float sh[];
-    float* xf = sh;            // [in_dim]
-    float* tmp = sh + in_dim;  // [rank]
-    const int t = blockIdx.x, tid = threadIdx.x;
-    const __nv_bfloat16* xr = x + (size_t)t * in_dim;
-    for (int k = tid; k < in_dim; k += blockDim.x) xf[k] = __bfloat162float(xr[k]);  // bf16 ⊂ fp32: exact
-    __syncthreads();
-    for (int r = tid; r < rank; r += blockDim.x) {  // proj_a: one thread per rank, full in_dim dot product
-        const float* ar = A + (size_t)r * in_dim;
-        float acc = 0.0f;
-        for (int k = 0; k < in_dim; k++) acc += xf[k] * ar[k];
-        tmp[r] = acc;
+// dual-norm (recomputed per block) + proj_a: tmp[t, r] = sum_k dn[k] * A[r, k]     grid (rank, N). The row's rank
+// blocks need the same dn, so k_dual_norm's rms is recomputed per block — the row's m / h data is L2-resident
+// across the row's blocks, so the redundancy is cheap at decode's m, and proj_a's reduction keeps the verbatim's
+// block shape (bitwise, not merely fp32-close). dn is formed exactly as k_dual_norm stores it: ((m - h) * inv) *
+// w1[k], rounded, then fma'd with A[r, k].
+__global__ void k_norm_proja(const float* __restrict__ h, const float* __restrict__ m, const float* __restrict__ w1,
+                             const float* __restrict__ A, float* __restrict__ tmp, float* __restrict__ probe,
+                             int hd, int rank, float eps) {
+    __shared__ float sm[8];
+    const int r = blockIdx.x, t = blockIdx.y;
+    const size_t base = static_cast<size_t>(t) * hd;
+    const float* hr = h + base;
+    const float* mr = m + base;
+    float s = 0.0f;
+    for (int k = threadIdx.x; k < hd; k += blockDim.x) { const float d = mr[k] - hr[k]; s += d * d; }
+    s = block_sum(s, sm);
+    const float inv = rsqrtf(s / static_cast<float>(hd) + eps);
+    if (probe != nullptr && r == 0 && threadIdx.x == 0) probe[t] = sqrtf(s);  // the delta-norm, as k_dual_norm's probe
+    const float* ar = A + static_cast<size_t>(r) * hd;
+    float acc = 0.0f;
+    for (int k = threadIdx.x; k < hd; k += blockDim.x) {
+        const float d = mr[k] - hr[k];
+        acc += (d * inv * w1[k]) * ar[k];
     }
-    __syncthreads();
-    if (coda && flag[t] > 0.5f)  // scale_flag: the coda LoRA after </think>
-        for (int r = tid; r < rank; r += blockDim.x) tmp[r] *= cd;
-    __syncthreads();
-    float* yr = y + (size_t)t * out_dim;
-    for (int o = tid; o < out_dim; o += blockDim.x) {  // proj_b_add: one thread per output, rank dot product
-        const float* br = B + (size_t)o * rank;
-        float acc = 0.0f;
-        for (int r = 0; r < rank; r++) acc += tmp[r] * br[r];
-        yr[o] += acc;
-    }
+    acc = block_sum(acc, sm);
+    if (threadIdx.x == 0) tmp[static_cast<size_t>(t) * rank + r] = acc;
 }
 
-// Fused mixer: k_dual_norm + k_proj_a + k_silu + k_mix_add in one launch (64 → 16 per pass). One block per row,
-// kTG threads. Shared: dn[hd] (the rms-normalised delta, hd-wide — 32 KB at hd = 8192) + tmp[rank]. A [rank, hd],
-// B [hd, rank] stream from L2. probe[hd] (nullable): the δ-norm ‖m − h‖, as k_dual_norm's probe. The rms reduction
-// and the two GEMVs keep a simple per-thread order (fp32-close to the verbatim, not bit-identical).
-__global__ void k_mixer_fused(float* __restrict__ h, const float* __restrict__ m, const float* __restrict__ w1,
-                              const float* __restrict__ A, const float* __restrict__ B, const float* __restrict__ g,
-                              float* __restrict__ probe, int hd, int rank, float eps) {
-    extern __shared__ float sh[];
-    float* dn = sh;          // [hd]
-    float* tmp = sh + hd;    // [rank]
-    __shared__ float red[8];  // block_sum scratch (kTG = 256 → 8 warps)
-    const int t = blockIdx.x, tid = threadIdx.x;
-    float* hr = h + (size_t)t * hd;  // the mixer adds its delta into h in place (as k_mix_add)
-    const float* mr = m + (size_t)t * hd;
-    float ss = 0.0f;
-    for (int k = tid; k < hd; k += blockDim.x) { const float d = mr[k] - hr[k]; dn[k] = d; ss += d * d; }
-    ss = block_sum(ss, red);
-    const float rms = rsqrtf(ss / static_cast<float>(hd) + eps);
-    if (probe != nullptr && tid == 0) probe[t] = sqrtf(ss);  // δ-norm (the M1-viability measurement)
-    for (int k = tid; k < hd; k += blockDim.x) dn[k] *= rms * w1[k];
-    __syncthreads();
-    for (int r = tid; r < rank; r += blockDim.x) {  // proj_a: one thread per rank, full hd dot product
-        const float* ar = A + (size_t)r * hd;
-        float acc = 0.0f;
-        for (int k = 0; k < hd; k++) acc += dn[k] * ar[k];
-        tmp[r] = acc;
+// silu + up-proj + gate + add into h     grid (ceil(hd / 256), N) — verbatim k_silu + k_mix_add in one launch.
+// The silu is applied to tmp on the fly: a / (1 + expf(-a)) is formed exactly as k_silu stores it (same rounding),
+// so the accumulation into h is the verbatim k_mix_add's fma chain, bitwise.
+__global__ void k_silu_mix_add(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g,
+                               float* __restrict__ h, int hd, int rank) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (j >= hd) return;
+    const float* tr = tmp + static_cast<size_t>(t) * rank;
+    const float* br = b + static_cast<size_t>(j) * rank;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        const float a = tr[r];
+        acc += (a / (1.0f + expf(-a))) * br[r];
     }
-    __syncthreads();
-    for (int r = tid; r < rank; r += blockDim.x) { const float a = tmp[r]; tmp[r] = a / (1.0f + expf(-a)); }  // silu
-    __syncthreads();
-    for (int j = tid; j < hd; j += blockDim.x) {  // up-proj + gate + add into h
-        const float* br = B + (size_t)j * rank;
-        float acc = 0.0f;
-        for (int r = 0; r < rank; r++) acc += tmp[r] * br[r];
-        hr[j] += g[j] * acc;
-    }
+    h[static_cast<size_t>(t) * hd + j] += g[j] * acc;
+}
+
+// bf16 input upcast folded into the reduction + the coda scale flag     grid (rank, N) — verbatim k_bf2f +
+// k_proj_a (+ k_scale_flag) in one launch. The upcast is exact (bf16 is a subset of fp32), so the reduction sees
+// the same fp32 values k_bf2f would have stored into d_xf_; the flag scale is the same single multiply
+// k_scale_flag applies to the row's tmp, applied before the store.
+__global__ void k_proja_bf16(const __nv_bfloat16* __restrict__ x, const float* __restrict__ a, float* __restrict__ tmp,
+                             const float* __restrict__ flag, float cd, int coda, int in_dim, int rank) {
+    __shared__ float sm[8];
+    const int r = blockIdx.x, t = blockIdx.y;
+    const __nv_bfloat16* xr = x + static_cast<size_t>(t) * in_dim;
+    const float* ar = a + static_cast<size_t>(r) * in_dim;
+    float s = 0.0f;
+    for (int k = threadIdx.x; k < in_dim; k += blockDim.x) s += __bfloat162float(xr[k]) * ar[k];
+    s = block_sum(s, sm);
+    if (coda && cd != 1.0f && flag[t] > 0.5f) s *= cd;
+    if (threadIdx.x == 0) tmp[static_cast<size_t>(t) * rank + r] = s;
 }
 
 float* LoopAdapter::up(const std::vector<float>& v, std::string& err) {
@@ -366,13 +368,14 @@ void LoopAdapter::lora_add_bf(int kind, int pass, int il, const __nv_bfloat16* x
     lora_add(kind, pass, il, d_xf_, y, N, s);
 }
 
-// [loop Phase 1] the fused replacements. Same weight selection as mixer / lora_add; one launch per chain, the
-// intermediates (the mixer's hd-wide dn, the LoRA's rank-wide tmp + the upcast x) in shared memory.
+// [loop Phase 1] the fused replacements (round 2 — bitwise identical to mixer / lora_add, half the launches).
+// Same weight selection; k_norm_proja writes the pre-silu tmp to d_tmp_ (as the verbatim k_proj_a does), so the
+// engine-side scratch layout is unchanged.
 void LoopAdapter::mixer_fused(int il, float* h, const float* mprev, int N, cudaStream_t s, float* probe) {
     const Mix& m = mix_[il - core_start_];
     const int hd = hc_ * D_;
-    const int shmem = (hd + rank_mix_) * static_cast<int>(sizeof(float));  // dn[hd] + tmp[rank_mix]
-    k_mixer_fused<<<N, kTG, shmem, s>>>(h, mprev, m.norm1, m.a, m.b, m.gate, probe, hd, rank_mix_, 1e-6f);
+    k_norm_proja<<<dim3(rank_mix_, N), kTG, 0, s>>>(h, mprev, m.norm1, m.a, d_tmp_, probe, hd, rank_mix_, 1e-6f);
+    k_silu_mix_add<<<dim3((hd + 255) / 256, N), 256, 0, s>>>(d_tmp_, m.b, m.gate, h, hd, rank_mix_);
 }
 
 void LoopAdapter::lora_fused_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s) {
@@ -382,8 +385,8 @@ void LoopAdapter::lora_fused_bf(int kind, int pass, int il, const __nv_bfloat16*
     if (pass >= 1 && is_core(il)) l = &core_[static_cast<size_t>((pass - 1) * (core_end_ - core_start_) + (il - core_start_)) * 2 + kind];
     else if (pass == 0 && il >= core_end_ && il < core_end_ + coda_n_) { l = &coda_[static_cast<size_t>(il - core_end_) * 2 + kind]; coda = true; cd = cd_[il - core_end_]; }
     if (!l || !l->a) return;
-    const int shmem = (l->in + l->rank) * static_cast<int>(sizeof(float));  // xf[in] + tmp[rank]
-    k_lora_fused<<<N, kTG, shmem, s>>>(x, l->a, l->b, y, d_flag_, cd, coda ? 1 : 0, l->in, l->out, l->rank);
+    k_proja_bf16<<<dim3(l->rank, N), kTG, 0, s>>>(x, l->a, d_tmp_, d_flag_, cd, coda ? 1 : 0, l->in, l->rank);
+    k_proj_b_add<<<dim3((l->out + 255) / 256, N), 256, 0, s>>>(d_tmp_, l->b, y, l->out, l->rank);
 }
 
 }  // namespace flash

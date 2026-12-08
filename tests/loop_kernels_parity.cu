@@ -1,11 +1,13 @@
 // tests/loop_kernels_parity.cu — Phase 1 parity gate (LOOPED_PERF_PLAN "Parity and verification").
 //
-// The fused loop kernels (k_lora_fused, k_mixer_fused) against the verbatim Strata chains they replace, on the REAL
-// adapter file, for m ∈ {1..6} verify rows: max-abs and max-relative error per chain. The fused kernels keep a
-// different accumulation order than the verbatim block reductions, so the result is fp32-close, not bit-identical;
-// the gate is the fp32-accumulation tolerance, measured here not assumed (a relative error at the 1e-5..1e-4 level is
-// rounding; anything larger is a real bug). Every core layer's mixer + both LoRAs, and every coda layer's LoRA, are
-// exercised; the reported number is the worst over layers.
+// The fused loop kernels (round 2: k_norm_proja + k_silu_mix_add, k_proja_bf16 + k_proj_b_add) against the verbatim
+// Strata chains they replace, on the REAL adapter file, for m ∈ {1..6} verify rows: max-abs and max-relative error
+// per chain. Round 2 keeps the verbatim's grid shapes and accumulation orders (only the elementwise / preprocessing
+// kernels are folded into their GEMV neighbours), so every fused chain must be BITWISE identical — the expected
+// result is max_abs = 0.000e+00 on every line. Any nonzero number is a real bug (a wrong weight, a wrong index, a
+// missing silu, or a reduction-order drift), not rounding. The 1e-3 relative gate stays as a backstop. Every core
+// layer's mixer + both LoRAs, and every coda layer's LoRA, are exercised; the reported number is the worst over
+// layers.
 //
 //   podman run --rm --device nvidia.com/gpu=all -v $HF_ROOT:/models localhost/qengine:loop \
 //     /app/build/loop_kernels_parity /models/<...>/Qwen4-35B-A3B-Loop.safetensors
