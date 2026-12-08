@@ -1781,6 +1781,7 @@ private:
     // fusion) instead of the verbatim Strata chains. Default off until tests/loop_kernels_parity passes on the
     // real adapter file (the fused kernels are fp32-close, not bit-identical — LOOPED_PERF_PLAN Track A).
     bool loop_fused_ = false;
+    bool loop_pair_ = false;   // [loop Phase 2] QE_LOOP_PAIR: the LoRA pair (proja+projb) in one launch
     int lp_core_ = 0;        // core_len = core_end - core_start (0: probe not allocated)
     float* lp_delta_ = nullptr;
     int* lp_router_ = nullptr;

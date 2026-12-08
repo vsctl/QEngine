@@ -150,7 +150,7 @@ endforeach()
 # (they link loop_adapter + safetensors, not the engine). Both need a FREE GPU to run (the adapter is ~294 MiB +
 # scratch + a CUDA context), so they are built but not added to ctest. Built only where the sources + tests/ exist
 # (the Docker build stage has no tests/; the runtime image copies the binaries — see Dockerfile).
-foreach(t loop_kernels_bench loop_kernels_parity)
+foreach(t loop_kernels_bench loop_kernels_parity loop_qsa_uva_bench)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cu)
     add_executable(${t} tests/${t}.cu src/flash/loop_adapter.cpp src/flash/loop_adapter.cu src/safetensors.cpp)
     target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)

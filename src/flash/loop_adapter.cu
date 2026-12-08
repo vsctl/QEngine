@@ -233,6 +233,75 @@ __global__ void k_proja_bf16(const __nv_bfloat16* __restrict__ x, const float* _
     if (threadIdx.x == 0) tmp[static_cast<size_t>(t) * rank + r] = s;
 }
 
+// [loop Phase 2 round 3] k_proja_bf16 + k_proj_b_add in ONE launch. Grid (ceil(out / 256), N), 256 threads —
+// k_proj_b_add's verbatim grid. Phase 1 replicates k_proja_bf16 bitwise: the same stride-256 mapping (thread e owns
+// k = e, e + 256, ...), the same fma chain (s += bf2f(x[k]) * a[j][k]), the same block_sum tree (warp shfl_down
+// 16..1, cross-warp smem, lane-0 broadcast), the same single-multiply coda scale before the store — chunked over j
+// (kLoopPairG per round so the partial sums stay in registers). Phase 2 is k_proj_b_add verbatim: one output o per
+// thread, sequential rank loop, y[t * out + o] += acc; tmp is read from smem instead of the global d_tmp_ (the same
+// fp32 values). The A-proj is recomputed per output block (out / 256 blocks per row); the redundant A reads are
+// concurrent-block L2 hits (every block of a row reads the same weights at the same time). Round 1's k_lora_fused
+// lost by trading block parallelism for launch count (one block per row, each thread walking whole weight rows);
+// this keeps BOTH verbatim decompositions. Expectation: BITWISE identical to the round-2 chain (parity harness).
+constexpr int kLoopPairG = 16;
+__global__ void k_lora_pair(const __nv_bfloat16* __restrict__ x, const float* __restrict__ a,
+                            const float* __restrict__ b, float* __restrict__ y,
+                            const float* __restrict__ flag, float cd, int coda,
+                            int in_dim, int rank, int out_dim) {
+    __shared__ float smw[8][kLoopPairG];   // block_sum's cross-warp scratch, per chunk
+    __shared__ float smtmp[kLoopMaxRank];  // this row's tmp[rank] — phase 2 reads it
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const __nv_bfloat16* xr = x + static_cast<size_t>(t) * in_dim;
+    const bool sc = coda && cd != 1.0f && flag[t] > 0.5f;  // the verbatim per-block condition, hoisted (same value)
+    for (int j0 = 0; j0 < rank; j0 += kLoopPairG) {
+        const int ng = (rank - j0 < kLoopPairG) ? rank - j0 : kLoopPairG;
+        float s[kLoopPairG];
+#pragma unroll
+        for (int g = 0; g < kLoopPairG; g++) {
+            float acc = 0.0f;
+            if (g < ng) {
+                const float* ar = a + static_cast<size_t>(j0 + g) * in_dim;
+                for (int k = threadIdx.x; k < in_dim; k += blockDim.x) acc += __bfloat162float(xr[k]) * ar[k];
+            }
+            s[g] = acc;
+        }
+        // block_sum phase 1: the warp tree (shfl_down 16..1); lane 0 ends with the warp's sum per g
+#pragma unroll
+        for (int g = 0; g < kLoopPairG; g++) {
+            float v = s[g];
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+            s[g] = v;
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int g = 0; g < kLoopPairG; g++) smw[w][g] = s[g];
+        }
+        __syncthreads();
+        // block_sum phase 2: lanes 0..7 read the 8 warp sums, the 32-lane tree, the lane-0 broadcast
+        float tt[kLoopPairG];
+#pragma unroll
+        for (int g = 0; g < kLoopPairG; g++) {
+            float v = (lane < 8) ? smw[lane][g] : 0.0f;
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+            tt[g] = __shfl_sync(0xffffffffu, v, 0);
+        }
+        __syncthreads();  // orders smw for the next chunk (the verbatim block_sum's trailing sync)
+        if (threadIdx.x < ng) {
+            float v = tt[threadIdx.x];
+            if (sc) v *= cd;  // the verbatim's single multiply, before the store
+            smtmp[j0 + threadIdx.x] = v;
+        }
+    }
+    __syncthreads();  // every smtmp store visible to phase 2
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= out_dim) return;
+    const float* br = b + static_cast<size_t>(o) * rank;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) acc += smtmp[r] * br[r];
+    y[static_cast<size_t>(t) * out_dim + o] += acc;
+}
+
 float* LoopAdapter::up(const std::vector<float>& v, std::string& err) {
     float* p = nullptr;
     if (cudaMalloc(reinterpret_cast<void**>(&p), v.size() * sizeof(float)) != cudaSuccess) { err = "loop: cudaMalloc failed"; return nullptr; }
@@ -387,6 +456,18 @@ void LoopAdapter::lora_fused_bf(int kind, int pass, int il, const __nv_bfloat16*
     if (!l || !l->a) return;
     k_proja_bf16<<<dim3(l->rank, N), kTG, 0, s>>>(x, l->a, d_tmp_, d_flag_, cd, coda ? 1 : 0, l->in, l->rank);
     k_proj_b_add<<<dim3((l->out + 255) / 256, N), 256, 0, s>>>(d_tmp_, l->b, y, l->out, l->rank);
+}
+
+// [loop Phase 2 round 3] the LoRA pair in one launch (k_lora_pair): bitwise-identical to lora_fused_bf's chain,
+// one launch fewer per call and no d_tmp_ round-trip (tmp stays on-chip). Same weight selection. QE_LOOP_PAIR.
+void LoopAdapter::lora_pair_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s) {
+    const Lora* l = nullptr;
+    float cd = 1.0f;
+    bool coda = false;
+    if (pass >= 1 && is_core(il)) l = &core_[static_cast<size_t>((pass - 1) * (core_end_ - core_start_) + (il - core_start_)) * 2 + kind];
+    else if (pass == 0 && il >= core_end_ && il < core_end_ + coda_n_) { l = &coda_[static_cast<size_t>(il - core_end_) * 2 + kind]; coda = true; cd = cd_[il - core_end_]; }
+    if (!l || !l->a) return;
+    k_lora_pair<<<dim3((l->out + 255) / 256, N), 256, 0, s>>>(x, l->a, l->b, y, d_flag_, cd, coda ? 1 : 0, l->in, l->rank, l->out);
 }
 
 }  // namespace flash

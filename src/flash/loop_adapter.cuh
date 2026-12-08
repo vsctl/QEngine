@@ -56,6 +56,8 @@ public:
     // The engine wires these in behind QE_LOOP_FUSED; the parity / bench harnesses call them directly.
     void mixer_fused(int il, float* h, const float* mprev, int N, cudaStream_t s, float* probe = nullptr);
     void lora_fused_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s);
+    // [loop Phase 2 round 3] k_proja_bf16 + k_proj_b_add in one launch; bitwise-identical to lora_fused_bf's chain.
+    void lora_pair_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s);
     // The coda LoRA strength of every layer: -1 restores the file's per-layer meta.cd_omega, a value
     // replaces all of them (the request's loop_cd_omega). Host-side; the graphs key on it (the value
     // reaches k_scale_flag as a kernel argument).

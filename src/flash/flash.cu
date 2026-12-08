@@ -3038,6 +3038,13 @@ void Worker::alloc_state() {
     if (loop_fused_)
         fprintf(stderr, "[loop] QE_LOOP_FUSED on: fused mixer / LoRA kernels + flush_y snapshot fusion "
                 "(kernel parity bitwise-identical to the verbatim chain: tests/loop_kernels_parity, 2026-12-07).\n");
+    // [loop Phase 2] QE_LOOP_PAIR: k_proja_bf16 + k_proj_b_add in one launch (k_lora_pair) — bitwise-identical to
+    // the round-2 chain by construction (same stride-256 mapping, same block_sum tree, same fma pattern, verbatim
+    // projb loop); the parity harness (round 3) is the gate. Independent of QE_LOOP_FUSED (same weights either way).
+    loop_pair_ = env_int("QE_LOOP_PAIR", 0);
+    if (loop_pair_)
+        fprintf(stderr, "[loop] QE_LOOP_PAIR on: the LoRA pair in one launch (k_lora_pair, phase-2 round 3 — "
+                "bitwise-identical to the round-2 chain: tests/loop_kernels_parity).\n");
     stepc_ = (unsigned*)dalloc(4);
     if (p_.pp()) {  // pipeline stage: the decode rows' hand-off staging (prefill rows go straight into the batch R)
         pp_din_ = (float*)dalloc((size_t)MAXM * RW * 4);   // (batched steps: up to MAXM rows of a sequence group)
@@ -7622,8 +7629,9 @@ void Worker::trunk(int m, const int* toks) {
             }
         }
         nfs(part_, (size_t)m * H, 0, 5);
-        if (loop_run) {  // [loop 2c] attn LoRA on the token mixer's output (x_ is bf16: upcast, exact); [loop Phase 1] fused behind QE_LOOP_FUSED
-            if (loop_fused_) loop_.lora_fused_bf(0, pass, li, x_, part_, m, st_);
+        if (loop_run) {  // [loop 2c] attn LoRA on the token mixer's output (x_ is bf16: upcast, exact); [loop Phase 1] fused behind QE_LOOP_FUSED; [Phase 2] the pair behind QE_LOOP_PAIR
+            if (loop_pair_) loop_.lora_pair_bf(0, pass, li, x_, part_, m, st_);
+            else if (loop_fused_) loop_.lora_fused_bf(0, pass, li, x_, part_, m, st_);
             else loop_.lora_add_bf(0, pass, li, x_, part_, m, st_);
         }
         next_hc_ = &L.hcm;
@@ -7639,8 +7647,9 @@ void Worker::trunk(int m, const int* toks) {
         moe(L, m);
         nfs(part_, (size_t)m * H, 0, 9);
         if (loop_probe_ && loop_run && loop_.is_core(li)) loop_probe_capture(li, pass, m);  // [loop-probe] router top-8 + margin + MoE divergence (before the mlp LoRA touches part_)
-        if (loop_run) {  // [loop 2c] mlp LoRA on the MoE block's output (x_ is bf16: upcast, exact); [loop Phase 1] fused behind QE_LOOP_FUSED
-            if (loop_fused_) loop_.lora_fused_bf(1, pass, li, x_, part_, m, st_);
+        if (loop_run) {  // [loop 2c] mlp LoRA on the MoE block's output (x_ is bf16: upcast, exact); [Phase 2] the pair behind QE_LOOP_PAIR
+            if (loop_pair_) loop_.lora_pair_bf(1, pass, li, x_, part_, m, st_);
+            else if (loop_fused_) loop_.lora_fused_bf(1, pass, li, x_, part_, m, st_);
             else loop_.lora_add_bf(1, pass, li, x_, part_, m, st_);
         }
         next_hc_ = li + 1 < p_.l1 ? &L_[li + 1].hca : p_.last() ? &mixer_ : nullptr;

@@ -7,7 +7,8 @@
 // result is max_abs = 0.000e+00 on every line. Any nonzero number is a real bug (a wrong weight, a wrong index, a
 // missing silu, or a reduction-order drift), not rounding. The 1e-3 relative gate stays as a backstop. Every core
 // layer's mixer + both LoRAs, and every coda layer's LoRA, are exercised; the reported number is the worst over
-// layers.
+// layers. Round 3 (phase 2) adds the LoRA pair: k_proja_bf16 + k_proj_b_add in ONE launch (k_lora_pair), compared
+// against the same verbatim chain — bitwise expectation on its own lines (lora-pair / coda-pair).
 //
 //   podman run --rm --device nvidia.com/gpu=all -v $HF_ROOT:/models localhost/qengine:loop \
 //     /app/build/loop_kernels_parity /models/<...>/Qwen4-35B-A3B-Loop.safetensors
@@ -71,7 +72,7 @@ int main(int argc, char** argv) {
     }
 
     const int maxm = 6;
-    float *h0, *mprev0, *y0, *h_v, *h_f, *y_v, *y_f;
+    float *h0, *mprev0, *y0, *h_v, *h_f, *y_v, *y_f, *y_p;
     __nv_bfloat16* xbf;
     CK(cudaMalloc(&h0, (size_t)maxm * hd * 4));
     CK(cudaMalloc(&mprev0, (size_t)maxm * hd * 4));
@@ -80,6 +81,7 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&h_f, (size_t)maxm * hd * 4));
     CK(cudaMalloc(&y_v, (size_t)maxm * kD * 4));
     CK(cudaMalloc(&y_f, (size_t)maxm * kD * 4));
+    CK(cudaMalloc(&y_p, (size_t)maxm * kD * 4));
     CK(cudaMalloc(&xbf, (size_t)maxm * kD * 2));
     std::vector<float> hb((size_t)maxm * hd), mb((size_t)maxm * hd), yb((size_t)maxm * kD);
     fill(hb.data(), hb.size(), 11);
@@ -113,6 +115,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     for (int m : {1, 3, 6}) {
         double mix_a = 0, mix_r = 0, attn_a = 0, attn_r = 0, mlp_a = 0, mlp_r = 0, coda_a = 0, coda_r = 0;
+        double pair_a = 0, pair_r = 0, cpair_a = 0, cpair_r = 0;  // [round 3] the LoRA pair (k_lora_pair) vs verbatim
         for (int i = 0; i < core; i++) {
             const int il = cs + i;
             // mixer: verbatim vs fused on the same (h, mprev), each in place; h_v / h_f both start from the device h0
@@ -124,16 +127,21 @@ int main(int argc, char** argv) {
             double ma, mr;
             cmp(h_v, h_f, m * hd, ma, mr);
             mix_a = std::max(mix_a, ma); mix_r = std::max(mix_r, mr);
-            // attn + mlp LoRA (core, pass 1): y_v / y_f both start from the device y0
+            // attn + mlp LoRA (core, pass 1): y_v / y_f / y_p all start from the device y0
             for (int kind = 0; kind < 2; kind++) {
                 CK(cudaMemcpy(y_v, y0, (size_t)m * kD * 4, cudaMemcpyDeviceToDevice));
                 CK(cudaMemcpy(y_f, y0, (size_t)m * kD * 4, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(y_p, y0, (size_t)m * kD * 4, cudaMemcpyDeviceToDevice));
                 ad.lora_add_bf(kind, 1, il, xbf, y_v, m, s);
                 ad.lora_fused_bf(kind, 1, il, xbf, y_f, m, s);
+                ad.lora_pair_bf(kind, 1, il, xbf, y_p, m, s);  // [round 3] the pair: proja+projb in one launch
                 CK(cudaStreamSynchronize(s));
                 cmp(y_v, y_f, m * kD, ma, mr);
                 if (kind == 0) { attn_a = std::max(attn_a, ma); attn_r = std::max(attn_r, mr); }
                 else { mlp_a = std::max(mlp_a, ma); mlp_r = std::max(mlp_r, mr); }
+                double pa, pr;
+                cmp(y_v, y_p, m * kD, pa, pr);
+                pair_a = std::max(pair_a, pa); pair_r = std::max(pair_r, pr);
             }
         }
         for (int j = 0; j < f.coda_n; j++) {
@@ -141,12 +149,17 @@ int main(int argc, char** argv) {
             for (int kind = 0; kind < 2; kind++) {  // the coda LoRA carries the cd_omega scale_flag
                 CK(cudaMemcpy(y_v, y0, (size_t)m * kD * 4, cudaMemcpyDeviceToDevice));
                 CK(cudaMemcpy(y_f, y0, (size_t)m * kD * 4, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(y_p, y0, (size_t)m * kD * 4, cudaMemcpyDeviceToDevice));
                 ad.lora_add_bf(kind, 0, il, xbf, y_v, m, s);
                 ad.lora_fused_bf(kind, 0, il, xbf, y_f, m, s);
+                ad.lora_pair_bf(kind, 0, il, xbf, y_p, m, s);  // [round 3] the pair, with the coda scale
                 CK(cudaStreamSynchronize(s));
                 double ma, mr;
                 cmp(y_v, y_f, m * kD, ma, mr);
                 coda_a = std::max(coda_a, ma); coda_r = std::max(coda_r, mr);
+                double pa, pr;
+                cmp(y_v, y_p, m * kD, pa, pr);
+                cpair_a = std::max(cpair_a, pa); cpair_r = std::max(cpair_r, pr);
             }
         }
         auto line = [&](const char* name, double ma, double mr) {
@@ -158,6 +171,8 @@ int main(int argc, char** argv) {
         line("attn-LoRA", attn_a, attn_r);
         line("mlp-LoRA", mlp_a, mlp_r);
         line("coda-LoRA", coda_a, coda_r);
+        line("lora-pair", pair_a, pair_r);    // [round 3] core attn+mlp, one-launch pair vs verbatim
+        line("coda-pair", cpair_a, cpair_r);  // [round 3] coda, with the cd_omega scale
     }
     printf("[parity] %s (gate: max_rel <= %.0e)\n", ok ? "ALL PASS" : "FAILURES", kRelGate);
     CK(cudaStreamDestroy(s));
