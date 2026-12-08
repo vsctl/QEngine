@@ -51,8 +51,9 @@ public:
     // the ported one. x is [N, D]; the LoRA's in dim is validated against D at parse.
     void lora_add_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s);
     // [loop Phase 1] the fused replacements (LOOPED_PERF_PLAN Track A): one launch per chain instead of 3-4, the
-    // intermediates in shared memory. Same math, fp32-close to the verbatim chain (parity: tests/loop_kernels_parity).
-    // The engine wires these in behind QE_LOOP_FUSED once parity passes; the parity / bench harnesses call them directly.
+    // intermediates in shared memory. BITWISE identical to the verbatim chains (parity: tests/loop_kernels_parity,
+    // 2026-12-07: max_abs 0.000e+00 on every chain — same grid shapes, same accumulation orders).
+    // The engine wires these in behind QE_LOOP_FUSED; the parity / bench harnesses call them directly.
     void mixer_fused(int il, float* h, const float* mprev, int N, cudaStream_t s, float* probe = nullptr);
     void lora_fused_bf(int kind, int pass, int il, const __nv_bfloat16* x, float* y, int N, cudaStream_t s);
     // The coda LoRA strength of every layer: -1 restores the file's per-layer meta.cd_omega, a value

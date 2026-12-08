@@ -3032,11 +3032,12 @@ void Worker::alloc_state() {
     }
     loop_probe_init();  // [loop-probe] QE_LOOP_PROBE: the Phase 0b probe buffers (no-op when the probe is off)
     // [loop Phase 1] QE_LOOP_FUSED: the fused loop kernels (one launch per chain) behind the parity gate — off by
-    // default until tests/loop_kernels_parity passes on the real adapter file (fp32-close, not bit-identical).
+    // default until the engine-level gate passes; the kernel parity (tests/loop_kernels_parity) passed BITWISE on
+    // 2026-12-07 (max_abs 0.000e+00, all chains) and the bench cleared (fused <= verbatim per-step at every m).
     loop_fused_ = env_int("QE_LOOP_FUSED", 0) && loop_.passes() >= 2;
     if (loop_fused_)
         fprintf(stderr, "[loop] QE_LOOP_FUSED on: fused mixer / LoRA kernels + flush_y snapshot fusion "
-                "(parity gate: tests/loop_kernels_parity — fp32-close, not bit-identical to the verbatim chain).\n");
+                "(kernel parity bitwise-identical to the verbatim chain: tests/loop_kernels_parity, 2026-12-07).\n");
     stepc_ = (unsigned*)dalloc(4);
     if (p_.pp()) {  // pipeline stage: the decode rows' hand-off staging (prefill rows go straight into the batch R)
         pp_din_ = (float*)dalloc((size_t)MAXM * RW * 4);   // (batched steps: up to MAXM rows of a sequence group)

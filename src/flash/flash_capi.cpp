@@ -7944,7 +7944,9 @@ int qe_logits_batched(void* p, int slot) {
     if (slot < 0 || slot >= (int)e->sl.size()) return 0;
     static const bool on = env_int("FLASH_LP_BATCH", 1) != 0;
     Slot& q = e->sl[slot];
-    if (!on || e->ppb || !q.lp || !q.con || !q.active || !e->batch_api) return 0;
+    // [loop 2c] a looped slot never joins the batched launch (the batched trunks carry no loop branch: it steps alone),
+    // so its rows would never be reduced here — refuse it and the reply keeps the constrained single path (qe_logits_read).
+    if (!on || e->ppb || !q.lp || !q.con || !q.active || !e->batch_api || e->slot_loop(q)) return 0;
     if (slot == e->cs || e->bin) e->drain();  // (nothing of it queued ahead under the constrained setting)
     q.con = false;
     q.lpb = true;
