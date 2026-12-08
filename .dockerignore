@@ -1,5 +1,6 @@
 # only what the image needs: CMakeLists.txt, src/, server/, vectors/, tools/flash_kl_ref.py, requirements.txt, LICENSE, VERSION, data/dsv4/,
-# tools/glm/draft_vocab_49k.i32, tools/glm/expert_prior_gen.f32, docker/qengine-entrypoint
+# tools/glm/draft_vocab_49k.i32, tools/glm/expert_prior_gen.f32, docker/qengine-entrypoint, and the two loop-kernel
+# harnesses (tests/loop_kernels_bench.cu / loop_kernels_parity.cu — built into the image; the rest of tests/ stays out)
 *
 !CMakeLists.txt
 !docker/qengine-entrypoint
@@ -13,5 +14,7 @@
 !data/dsv4/
 !tools/glm/draft_vocab_49k.i32
 !tools/glm/expert_prior_gen.f32
+!tests/loop_kernels_bench.cu
+!tests/loop_kernels_parity.cu
 **/__pycache__
 **/*.pyc
