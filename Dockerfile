@@ -9,29 +9,34 @@
 #   docker build -t qengine .                       # with vision (torch, ~+4 GB)
 #   docker build -t qengine --build-arg VISION=0 .  # text only, no torch
 #   docker build -t qengine --build-arg CUDA_ARCHS=86 .  # RTX 3090 code only (faster build)
+#
+# Build parallelism: the three side engines (dsv4 / gpt-oss / inkling) are their OWN stages (build-dsv4,
+# build-gptoss, build-inkling), each keyed on its own sources + the shared engdeps layer. BuildKit builds the
+# independent stages concurrently, and an edit to one engine (or to the main src/flash tree) only rebuilds that
+# stage — a flash.cu edit no longer re-runs the three engine build.sh scripts. See engdeps for the shared-dep
+# contract: a new shared include must be added there or the engine stage fails loudly (missing header).
 
 ARG CUDA_VERSION=13.1.1
 ARG UBUNTU=ubuntu24.04
 
-# ---------------------------------------------------------------- build: libqengine.so
-FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS build
-# 86 = RTX 3000 series (tuned on the 3090), 89 = RTX 4000 series (not tested by us, not tuned), 120 = RTX 5000 series
-# (community-tested, not tuned). A source build without -DCMAKE_CUDA_ARCHITECTURES builds for the GPUs of its machine, plus sm_86.
-ARG CUDA_ARCHS="86;89;120"
-# Toolchain + ccache (used by the cmake build through the CMAKE_*_COMPILER_LAUNCHER options
-# below; the engine build.sh scripts are NOT routed through ccache — see their RUNs). The build id
-# (git hash) is stamped in a later step — see the QE_GIT_HASH RUN — so it no longer appears in any
-# expensive command and cannot invalidate these layers.
-# apt cache mounts: the package lists and .deb archives live in a buildah cache (id=qengine-apt), so they
-# survive layer invalidation — a rebuild after a source edit installs from the cache instead of re-downloading
-# (fully offline once any networked build has populated them). apt-get update tolerates being offline (it keeps
-# the cached lists); the old `rm -rf /var/lib/apt/lists/*` is gone because the mount keeps the lists out of the
-# image layer anyway, and running it would wipe the cache for the next build.
+# ---------------------------------------------------------------- toolchain (shared base for every build stage)
+# Toolchain + ccache. The engine build.sh scripts are NOT routed through ccache — see the engine stages' note.
+# apt cache mounts (id=qengine-apt / qengine-apt-lists) are shared with the sysdeps stage, so the package lists
+# and .deb archives survive layer invalidation across every stage — a rebuild after a source edit installs from
+# the cache instead of re-downloading (fully offline once any networked build has populated them). apt-get update
+# tolerates being offline (it keeps the cached lists); the mount keeps the lists out of the image layer anyway.
+FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS toolchain
 RUN --mount=type=cache,target=/var/cache/apt/archives,id=qengine-apt \
     --mount=type=cache,target=/var/lib/apt/lists,id=qengine-apt-lists \
     apt-get update || echo "[warn] apt-get update failed (offline?); using cached lists" >&2; \
     apt-get install -y --no-install-recommends cmake ninja-build g++ ccache
 ENV CCACHE_DIR=/root/.ccache CCACHE_MAXSIZE=12G CCACHE_BASEDIR=/src CCACHE_NOHASHDIR=1
+
+# ---------------------------------------------------------------- build: libqengine.so / libqflash*.so / libqglm.so
+FROM toolchain AS build
+# 86 = RTX 3000 series (tuned on the 3090), 89 = RTX 4000 series (not tested by us, not tuned), 120 = RTX 5000 series
+# (community-tested, not tuned). A source build without -DCMAKE_CUDA_ARCHITECTURES builds for the GPUs of its machine, plus sm_86.
+ARG CUDA_ARCHS="86;89;120"
 WORKDIR /src
 COPY CMakeLists.txt ./
 COPY src ./src
@@ -49,38 +54,11 @@ RUN --mount=type=cache,target=/root/.ccache,id=qengine-ccache,sharing=locked \
       -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
       -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
     && cmake --build build
-# DeepSeek-V4.1-Flash engine (libqdsv4.so; src/dsv4/build.sh, distro GCC 13, sm_86 code): built when the source tree
-# has it; the library lands in /src/dsv4out (empty otherwise) so the runtime stage can copy the directory either way
-# Not ccache-cached on purpose: these scripts compile the same .cu twice, once without -fPIC and
-# once with -Xcompiler -O3,-fPIC (the PIC server library), and ccache 4.9's nvcc mode does not put
-# -Xcompiler flags in the cache key — verified: the -fPIC compile hits the non-PIC entry and the
-# link fails (dsv4) or would silently ship non-PIC objects (gptoss, inkling). They rebuild from
-# scratch whenever the compile layer above is invalidated.
-RUN mkdir -p /src/dsv4out \
-    && if [ -f src/dsv4/build.sh ]; then \
-         CXX=g++ OUT=/src/build_dsv4 bash src/dsv4/build.sh \
-         && cp /src/build_dsv4/libqdsv4.so /src/dsv4out/; \
-       fi
-# gpt-oss-120B engine (libqgptoss.so; src/gptoss/build.sh with the distro GCC 13, sm_86 code only): built when the
-# source tree has it; the library lands in /src/gptossout (empty otherwise)
-RUN mkdir -p /src/gptossout \
-    && if [ -f src/gptoss/build.sh ]; then \
-         CXX=g++ OUT=/src/build_gptoss bash src/gptoss/build.sh \
-         && cp /src/build_gptoss/libqgptoss.so /src/gptossout/; \
-       fi
-# Inkling-2-Mini engine (libqinkling.so; src/inkling/build.sh with the distro GCC 13, sm_86 code only): built when the
-# source tree has it; the library lands in /src/inklingout (empty otherwise)
-RUN mkdir -p /src/inklingout \
-    && if [ -f src/inkling/build.sh ]; then \
-         CXX=g++ OUT=/src/build_inkling bash src/inkling/build.sh \
-         && cp /src/build_inkling/libqinkling.so /src/inklingout/; \
-       fi
 # Stamp the build id after compiling: the build context has no .git, so CMakeLists' git fallback
 # cannot run here; reconfigure with QE_GIT_HASH (--build-arg REVISION=$(git rev-parse HEAD)) and
 # rebuild — only the id translation unit changes and the libraries relink, so this step takes
-# seconds and leaves the compile layer above cached across commits. It sits after the three engine
-# RUNs so a commit bump re-runs only this step plus the two cheap copy RUNs below, and before the
-# GLM copy so libqglm.so is stamped before it is copied out.
+# seconds and leaves the compile layer above cached across commits. It sits before the GLM copy
+# so libqglm.so is stamped before it is copied out.
 ARG REVISION=unknown
 RUN cmake -S . -B build "-DQE_GIT_HASH=${REVISION}" \
     && cmake --build build
@@ -98,6 +76,48 @@ RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/glmout/build /src/glmou
 # its fixed expert ranking (data/dsv4/expert_profile_maya_s.txt, read by server/dsv4_engine.py) when the tree has it
 RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/dsv4data \
     && if [ -d /ctx/data/dsv4 ]; then cp -r /ctx/data/dsv4 /src/dsv4data/; fi
+
+# ---------------------------------------------------------------- engdeps: shared sources the side engines reach
+# Everything the three engine build.sh scripts compile or include OUTSIDE their own directory, traced transitively:
+#   dsv4  -> ../safetensors.cpp/.h, ../json.h, ../steer.h (-> env.h), ../kernels/sample.cu/.cuh (-> ../common.h -> env.h,
+#            spec.cuh -> ../common.h)
+#   inkling -> ../pool_order.h (via ink_capi.h)
+#   gptoss -> (self-contained, but shares the same deps set for simplicity)
+# CONTRACT: a new shared include used by any engine must be added HERE or that engine stage fails loudly with a
+# missing header. Over-inclusion is safe (only costs a rebuild when a shared dep genuinely changes); the whole
+# kernels/ dir is copied because sample.cu and its neighbours are linked by more than one engine.
+FROM toolchain AS engdeps
+WORKDIR /src
+COPY src/kernels ./src/kernels
+COPY src/common.h src/env.h src/json.h src/safetensors.h src/safetensors.cpp src/steer.h src/pool_order.h ./src/
+
+# ---------------------------------------------------------------- build-dsv4 (parallel stage; own cache key)
+# DeepSeek-V4.1-Flash engine (libqdsv4.so; src/dsv4/build.sh, distro GCC 13, sm_86 code).
+# NOT ccache-cached on purpose: build.sh compiles the same .cu twice, once without -fPIC and once with
+# -Xcompiler -O3,-fPIC (the PIC server library), and ccache 4.9's nvcc mode does not put -Xcompiler flags in
+# the cache key — verified: the -fPIC compile hits the non-PIC entry and the link fails (dsv4) or would silently
+# ship non-PIC objects (gptoss, inkling). Being its own stage, it rebuilds only when src/dsv4 or engdeps changes.
+FROM engdeps AS build-dsv4
+COPY src/dsv4 ./src/dsv4
+RUN mkdir -p /src/dsv4out \
+    && CXX=g++ OUT=/src/build_dsv4 bash src/dsv4/build.sh \
+    && cp /src/build_dsv4/libqdsv4.so /src/dsv4out/
+
+# ---------------------------------------------------------------- build-gptoss (parallel stage; own cache key)
+# gpt-oss-120B engine (libqgptoss.so; src/gptoss/build.sh with the distro GCC 13, sm_86 code only)
+FROM engdeps AS build-gptoss
+COPY src/gptoss ./src/gptoss
+RUN mkdir -p /src/gptossout \
+    && CXX=g++ OUT=/src/build_gptoss bash src/gptoss/build.sh \
+    && cp /src/build_gptoss/libqgptoss.so /src/gptossout/
+
+# ---------------------------------------------------------------- build-inkling (parallel stage; own cache key)
+# Inkling-2-Mini engine (libqinkling.so; src/inkling/build.sh with the distro GCC 13, sm_86 code only)
+FROM engdeps AS build-inkling
+COPY src/inkling ./src/inkling
+RUN mkdir -p /src/inklingout \
+    && CXX=g++ OUT=/src/build_inkling bash src/inkling/build.sh \
+    && cp /src/build_inkling/libqinkling.so /src/inklingout/
 
 # ---------------------------------------------------------------- runtime
 # base = CUDA runtime (libcudart) only; libcuda comes from the host driver (nvidia-container-toolkit)
@@ -146,6 +166,7 @@ RUN --mount=type=cache,target=/var/cache/apt/archives,id=qengine-apt \
 # engine libraries, the server code and the entrypoint. A src/engine edit recompiles `build` and
 # changes the COPY --from=build layers below, but sysdeps (apt/pip/libcublas) is untouched → cached →
 # offline rebuild. `COPY server` is last: a server-only edit invalidates just that one layer.
+# The three side engines come from their own parallel stages (build-dsv4 / build-gptoss / build-inkling).
 FROM sysdeps AS runtime
 
 WORKDIR /app
@@ -171,14 +192,14 @@ COPY VERSION ./
 COPY --from=build /src/build/qe_build.txt ./build/qe_build.txt
 # DeepSeek-V4.1-Flash engine (server default path build_dsv4/libqdsv4.so); it links cuBLAS / cuBLASLt
 # (libcublas itself is installed in the sysdeps stage above — decoupled from this layer)
-COPY --from=build /src/dsv4out/ ./build_dsv4/
+COPY --from=build-dsv4 /src/dsv4out/ ./build_dsv4/
 COPY --from=build /src/dsv4data/ ./data/
 # gpt-oss-120B engine (server default path build_gptoss/libqgptoss.so); it links cuBLAS too
-COPY --from=build /src/gptossout/ ./build_gptoss/
+COPY --from=build-gptoss /src/gptossout/ ./build_gptoss/
 # GLM-5.3-Flash engine (server default path build/libqglm.so) and its data files (tools/glm/); it links cuBLAS too
 COPY --from=build /src/glmout/ ./
 # Inkling-2-Mini engine (server default path build_srv/libqinkling.so); it links cuBLAS too
-COPY --from=build /src/inklingout/ ./build_srv/
+COPY --from=build-inkling /src/inklingout/ ./build_srv/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
 # the DSV4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
 RUN for d in build_dsv4 build_gptoss build_srv; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
