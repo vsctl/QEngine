@@ -86,10 +86,14 @@ RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/dsv4data \
 # CONTRACT: a new shared include used by any engine must be added HERE or that engine stage fails loudly with a
 # missing header. Over-inclusion is safe (only costs a rebuild when a shared dep genuinely changes); the whole
 # kernels/ dir is copied because sample.cu and its neighbours are linked by more than one engine.
+# Traced closure (2026-12-08, build4 round 1): dsv4 compiles ../safetensors.cpp + ../kernels/sample.cu;
+# sample.cu pulls ../idle_probe.cuh transitively, and the kernels/ headers pull ../gpu_guard.h + ../qe_log.h
+# (gpu_guard.h -> env.h, already listed). The three headers added in round 2 close the traced closure.
 FROM toolchain AS engdeps
 WORKDIR /src
 COPY src/kernels ./src/kernels
-COPY src/common.h src/env.h src/json.h src/safetensors.h src/safetensors.cpp src/steer.h src/pool_order.h ./src/
+COPY src/common.h src/env.h src/json.h src/safetensors.h src/safetensors.cpp src/steer.h src/pool_order.h \
+     src/idle_probe.cuh src/gpu_guard.h src/qe_log.h ./src/
 
 # ---------------------------------------------------------------- build-dsv4 (parallel stage; own cache key)
 # DeepSeek-V4.1-Flash engine (libqdsv4.so; src/dsv4/build.sh, distro GCC 13, sm_86 code).
