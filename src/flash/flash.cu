@@ -3031,16 +3031,19 @@ void Worker::alloc_state() {
         CUDA_CHECK(cudaMemcpy(loop_close_cur_, &none, 8, cudaMemcpyHostToDevice));
     }
     loop_probe_init();  // [loop-probe] QE_LOOP_PROBE: the Phase 0b probe buffers (no-op when the probe is off)
-    // [loop Phase 1] QE_LOOP_FUSED: the fused loop kernels (one launch per chain) behind the parity gate — off by
-    // default until the engine-level gate passes; the kernel parity (tests/loop_kernels_parity) passed BITWISE on
-    // 2026-12-07 (max_abs 0.000e+00, all chains) and the bench cleared (fused <= verbatim per-step at every m).
-    loop_fused_ = env_int("QE_LOOP_FUSED", 0) && loop_.passes() >= 2;
+    // [loop Phase 1] QE_LOOP_FUSED: the fused loop kernels (one launch per chain). ON by default since
+    // round 3b (2026-12-08): kernel parity passed BITWISE (max_abs 0.000e+00, all chains, 2026-12-07), the
+    // engine gate round 3 passed (exact token identity + KL=0) and the e2e rate cleared 242.2 -> 270.3
+    // tok/s. QE_LOOP_FUSED=0 restores the verbatim reference chain (engine-gate captures / regression).
+    loop_fused_ = env_int("QE_LOOP_FUSED", 1) && loop_.passes() >= 2;
     if (loop_fused_)
-        fprintf(stderr, "[loop] QE_LOOP_FUSED on: fused mixer / LoRA kernels + flush_y snapshot fusion "
-                "(kernel parity bitwise-identical to the verbatim chain: tests/loop_kernels_parity, 2026-12-07).\n");
-    // [loop Phase 2] QE_LOOP_PAIR: k_proja_bf16 + k_proj_b_add in one launch (k_lora_pair) — bitwise-identical to
-    // the round-2 chain by construction (same stride-256 mapping, same block_sum tree, same fma pattern, verbatim
-    // projb loop); the parity harness (round 3) is the gate. Independent of QE_LOOP_FUSED (same weights either way).
+        fprintf(stderr, "[loop] QE_LOOP_FUSED on (default since round 3b; QE_LOOP_FUSED=0 for the verbatim "
+                "reference chain): fused mixer / LoRA kernels + flush_y snapshot fusion "
+                "(kernel parity bitwise-identical: tests/loop_kernels_parity).\n");
+    // [loop Phase 2] QE_LOOP_PAIR: k_proja_bf16 + k_proj_b_add in one launch (k_lora_pair). Bitwise-identical
+    // to the round-2 chain by construction, but measured ~8x SLOWER (~157 us vs ~18 us per call — the round-3
+    // verdict, LOOPED_PERF_PLAN.md: redundant A-proj per output block at 16x less parallelism). ABANDONED;
+    // stays off — the gate + kernel remain for reference only. The production LoRA path is the fused chain.
     loop_pair_ = env_int("QE_LOOP_PAIR", 0);
     if (loop_pair_)
         fprintf(stderr, "[loop] QE_LOOP_PAIR on: the LoRA pair in one launch (k_lora_pair, phase-2 round 3 — "
